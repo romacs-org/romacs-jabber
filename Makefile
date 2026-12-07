@@ -1,0 +1,19 @@
+.PHONY: build test test-elixir test-elisp lint clean
+
+ROMACS ?= $(shell command -v romacs 2>/dev/null || echo "$(HOME)/.local/state/romacs/current/bin/romacs")
+ELIXIR_ENV ?=
+
+build:
+	cd daemon && MIX_ENV=prod mix deps.get && MIX_ENV=prod mix release --overwrite
+	chmod +x bin/romacs-jabber-daemon
+
+test: test-elixir test-elisp
+
+test-elixir:
+	cd daemon && ROMACS_JABBER_DB="/tmp/romacs-jabber-test-$$$$.db" mix test; rm -f /tmp/romacs-jabber-test-$$$$.db*
+
+test-elisp:
+	$(ROMACS) --batch -L lisp -L test -l ert -l test/romacs-jabber-tests.el -f ert-run-tests-batch-and-exit
+
+clean:
+	rm -rf daemon/_build lisp/*.elc test/*.elc

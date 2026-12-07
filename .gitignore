@@ -1,0 +1,20 @@
+# Elixir / Mix
+.hex/
+.mix/
+daemon/_build/
+daemon/deps/
+daemon/erl_crash.dump
+daemon/*.ez
+daemon/doc/
+
+# Elisp compiled artifacts
+lisp/*.elc
+test/*.elc
+
+# Runtime / test state
+*.db
+*.db-wal
+*.db-shm
+.test-state/
+result
+result-*
