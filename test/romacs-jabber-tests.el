@@ -240,8 +240,9 @@
         (should-not (memq (cdr ch) taken))))))
 
 (ert-deftest romacs-jabber-rpc-error-message-handles-all-types ()
-  "RPC error extraction handles hash tables, strings, and symbols without crashing."
+  "RPC error extraction handles hash tables, plists, strings, and symbols without crashing."
   (should (equal (romacs-jabber-rpc-error-message (romacs-jabber-rpc-object "message" "boom")) "boom"))
+  (should (equal (romacs-jabber-rpc-error-message '(:kind queue-full :message "full")) "full"))
   (should (equal (romacs-jabber-rpc-error-message "plain error") "plain error"))
   (should (equal (romacs-jabber-rpc-error-message 'timeout) "timeout")))
 
@@ -1037,21 +1038,254 @@
             (should (string-match-p "bare event arrives" (buffer-string)))))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
-(ert-deftest romacs-jabber-rpc-failed-configure-tears-down-connection ()
-  "Failed accounts.configure during hello tears down conn so subsequent requests retry cleanly."
-  (let* ((conn (romacs-jabber-rpc--conn-make))
-         (romacs-jabber-rpc--conn conn)
-         (romacs-jabber-accounts '(("me@example.org" :password "test")))
-         (queued-err nil))
-    (setf (romacs-jabber-rpc--conn-queued conn)
-          (list (list "roster.list" nil (lambda (_r e) (setq queued-err e)))))
-    (cl-letf (((symbol-function 'romacs-jabber-rpc--dispatch)
-               (lambda (_c method _p cb)
-                 (when (equal method "accounts.configure")
-                   (funcall cb nil (romacs-jabber-rpc--error "invalid_proxy" "bad proxy"))))))
-      (romacs-jabber-rpc--handle-hello conn (romacs-jabber-rpc-object "hello" "romacs-jabber"))
-      (should queued-err)
-      (should (null romacs-jabber-rpc--conn)))))
+;;; RPC client on `romacs-service'
+
+(ert-deftest romacs-jabber-rpc-wire-null-mapping ()
+  "Outbound nil becomes JSON null without mutating params; inbound null becomes nil."
+  (let* ((inner (romacs-jabber-rpc-object "b" nil))
+         (params (romacs-jabber-rpc-object "a" nil "v" (vector inner) "f" :false "n" 1))
+         (wire (romacs-jabber-rpc--wire-params params)))
+    (should (eq (gethash "a" wire) :null))
+    (should (eq (gethash "b" (aref (gethash "v" wire) 0)) :null))
+    (should (eq (gethash "f" wire) :false))
+    (should (null (gethash "a" params :missing)))
+    (should (null (gethash "b" inner :missing)))
+    (should (null (romacs-jabber-rpc--wire-params nil)))
+    (should (equal (json-serialize wire) (json-serialize wire))))
+  (let ((decoded (romacs-service-core-parse-line
+                  "{\"a\":null,\"l\":[null,{\"c\":null,\"d\":2}],\"f\":false}")))
+    (romacs-jabber-rpc--from-wire decoded)
+    (should (null (gethash "a" decoded :missing)))
+    (should (null (car (gethash "l" decoded))))
+    (should (null (gethash "c" (cadr (gethash "l" decoded)) :missing)))
+    (should (equal (gethash "d" (cadr (gethash "l" decoded))) 2))
+    (should (eq (gethash "f" decoded) :false))))
+
+(ert-deftest romacs-jabber-rpc-error-helpers-handle-hash-tables-and-plists ()
+  "Error helpers read daemon JSON-RPC errors and `romacs-service' error plists."
+  (let ((daemon (romacs-jabber-rpc--error "sent_persist_failed" "persist failed"))
+        (service (list :kind 'timeout :message "Service request 3 timed out")))
+    (should (equal (romacs-jabber-rpc-error-message daemon) "persist failed"))
+    (should (equal (romacs-jabber-rpc-error-kind daemon) "sent_persist_failed"))
+    (should (equal (romacs-jabber-rpc-error-message service) "Service request 3 timed out"))
+    (should (equal (romacs-jabber-rpc-error-kind service) "timeout"))
+    (should (equal (romacs-jabber-rpc-error-message '(:kind closed)) "closed"))
+    (should-not (romacs-jabber-rpc-error-kind "plain"))
+    (should-not (romacs-jabber-rpc-error-kind (romacs-jabber-rpc-object "message" "x")))))
+
+(ert-deftest romacs-jabber-rpc-lifecycle-hook-table ()
+  "Disconnect fires only when leaving `ready' unexpectedly; reconnect only after a prior ready."
+  (should (eq (romacs-jabber-rpc--lifecycle-hook 'ready 'reconnecting t)
+              'romacs-jabber-disconnect-functions))
+  (should (eq (romacs-jabber-rpc--lifecycle-hook 'ready 'failed t)
+              'romacs-jabber-disconnect-functions))
+  (should-not (romacs-jabber-rpc--lifecycle-hook 'ready 'stopped t))
+  (should-not (romacs-jabber-rpc--lifecycle-hook 'connecting 'reconnecting nil))
+  (should-not (romacs-jabber-rpc--lifecycle-hook 'configuring 'ready nil))
+  (should (eq (romacs-jabber-rpc--lifecycle-hook 'configuring 'ready t)
+              'romacs-jabber-reconnect-functions)))
+
+(defvar romacs-jabber-test--servers nil
+  "Fake daemon server processes started by the current test.")
+
+(defmacro romacs-jabber-test--with-socket (sock &rest body)
+  "Run BODY with SOCK bound to a private temp daemon socket path.
+The `jabber' service is registered fresh, user-managed, and removed after."
+  (declare (indent 1))
+  `(let* ((dir (make-temp-file "rj-svc-" t))
+          (,sock (expand-file-name "jabber.sock" dir))
+          (process-environment (cons (concat "ROMACS_JABBER_SOCKET=" ,sock)
+                                     process-environment))
+          (romacs-jabber-service-supervise 'external)
+          (romacs-jabber-rpc--was-connected nil)
+          (romacs-jabber-test--servers nil))
+     (romacs-service-unregister 'jabber)
+     (unwind-protect
+         (progn ,@body)
+       (romacs-service-unregister 'jabber)
+       (dolist (server romacs-jabber-test--servers)
+         (romacs-jabber-test--stop-daemon server))
+       (ignore-errors (delete-directory dir t)))))
+
+(defun romacs-jabber-test--wait (pred &optional timeout)
+  "Pump process I/O and timers until PRED is non-nil or TIMEOUT seconds pass."
+  (let ((deadline (+ (float-time) (or timeout 3.0))))
+    (while (and (not (funcall pred)) (< (float-time) deadline))
+      (accept-process-output nil 0.02))
+    (funcall pred)))
+
+(defun romacs-jabber-test--send (client &rest pairs)
+  "Send a JSON-RPC 2.0 object built from PAIRS to fake daemon CLIENT."
+  (process-send-string
+   client
+   (concat (json-serialize (apply #'romacs-jabber-rpc-object "jsonrpc" "2.0" pairs)) "\n")))
+
+(defun romacs-jabber-test--start-daemon (sock epoch handler)
+  "Start a fake romacs-jabber daemon on SOCK greeting with EPOCH.
+HANDLER is called with (CLIENT MSG) for each parsed request."
+  (let ((server
+         (make-network-process
+          :name (format "rj-fake-daemon-%s" epoch)
+          :server t :family 'local :service sock :coding 'binary :noquery t
+          :log (lambda (server client _msg)
+                 (process-put server 'client client)
+                 (set-process-framing client 'lines (* 1024 1024))
+                 (process-send-string
+                  client
+                  (concat (json-serialize
+                           (romacs-jabber-rpc-object
+                            "hello" "romacs-jabber" "version" [1 0] "capabilities" []
+                            "max_line" 1048576 "db" "example.db" "epoch" epoch))
+                          "\n")))
+          :filter (lambda (client frames)
+                    (dolist (line frames)
+                      (when-let* ((msg (romacs-service-core-parse-line line)))
+                        (funcall handler client msg)))))))
+    (push server romacs-jabber-test--servers)
+    server))
+
+(defun romacs-jabber-test--stop-daemon (server)
+  "Stop fake daemon SERVER and its accepted client."
+  (when-let* ((client (process-get server 'client)))
+    (when (process-live-p client) (delete-process client)))
+  (when (process-live-p server) (delete-process server)))
+
+(ert-deftest romacs-jabber-rpc-cold-start-configures-before-queued-requests ()
+  "Queued requests wait for `accounts.configure'; results, errors, nulls and events adapt."
+  (romacs-jabber-test--with-socket sock
+    (let* ((romacs-jabber-accounts '(("me@example.org" :password "pw")))
+           (seen nil) (ok nil) (failed nil) (events nil)
+           (romacs-jabber-event-functions
+            (list (lambda (method params)
+                    (push (list method (gethash "n" params) (gethash "x" params :missing)) events))))
+           (client nil))
+      (romacs-jabber-test--start-daemon
+       sock "ep-1"
+       (lambda (c msg)
+         (let ((id (gethash "id" msg)) (method (gethash "method" msg)))
+           (setq client c)
+           (push (cons method (gethash "params" msg)) seen)
+           (pcase method
+             ("accounts.configure"
+              (romacs-jabber-test--send c "id" id "result" (romacs-jabber-rpc-object "accounts" [])))
+             ("roster.list"
+              (romacs-jabber-test--send c "id" id "result"
+                                        (romacs-jabber-rpc-object "contacts" [] "subject" :null)))
+             ("messages.send"
+              (romacs-jabber-test--send c "id" id "error"
+                                        (romacs-jabber-rpc--error "sent_persist_failed" "persist")))))))
+      (romacs-jabber-rpc-request "roster.list" (romacs-jabber-rpc-object "account" nil)
+                                 (lambda (r e) (setq ok (list r e))))
+      (should (romacs-jabber-test--wait (lambda () ok)))
+      (should (romacs-jabber-rpc-connected-p))
+      (should (equal (romacs-service-epoch 'jabber) "ep-1"))
+      (should (equal (mapcar #'car (reverse seen)) '("accounts.configure" "roster.list")))
+      (let ((configure (cdr (car (last seen)))))
+        (should (equal (gethash "jid" (car (gethash "accounts" configure))) "me@example.org")))
+      (should (eq (gethash "account" (cdr (car seen)) :missing) :null))
+      (should (null (nth 1 ok)))
+      (should (null (gethash "subject" (nth 0 ok) :missing)))
+      (romacs-jabber-rpc-request "messages.send" nil (lambda (r e) (setq failed (list r e))))
+      (should (romacs-jabber-test--wait (lambda () failed)))
+      (should (null (nth 0 failed)))
+      (should (equal (romacs-jabber-rpc-error-kind (nth 1 failed)) "sent_persist_failed"))
+      (should (equal (romacs-jabber-rpc-error-message (nth 1 failed)) "persist"))
+      (romacs-jabber-test--send client "method" "presence.changed"
+                                "params" (romacs-jabber-rpc-object "n" 7 "x" :null))
+      (should (romacs-jabber-test--wait (lambda () events)))
+      (should (equal events '(("presence.changed" 7 nil)))))))
+
+(ert-deftest romacs-jabber-rpc-failed-configure-fails-queued-requests ()
+  "A failed `accounts.configure' fails queued requests with its message and never sends them."
+  (romacs-jabber-test--with-socket sock
+    (let ((romacs-jabber-accounts '(("me@example.org" :password "pw")))
+          (inhibit-message t)
+          (seen nil) (queued-err nil))
+      (romacs-jabber-test--start-daemon
+       sock "ep-1"
+       (lambda (c msg)
+         (push (gethash "method" msg) seen)
+         (romacs-jabber-test--send c "id" (gethash "id" msg) "error"
+                                   (romacs-jabber-rpc--error "invalid_proxy" "bad proxy"))))
+      (romacs-jabber-rpc-request "roster.list" nil (lambda (_r e) (setq queued-err e)))
+      (should (romacs-jabber-test--wait (lambda () queued-err)))
+      (should (equal (romacs-jabber-rpc-error-kind queued-err) "configure-failed"))
+      (should (equal (romacs-jabber-rpc-error-message queued-err) "bad proxy"))
+      (should (equal seen '("accounts.configure")))
+      (should-not (romacs-jabber-rpc-connected-p)))))
+
+(ert-deftest romacs-jabber-rpc-without-accounts-skips-configure ()
+  "With no accounts configured the service is ready at hello and requests go straight out."
+  (romacs-jabber-test--with-socket sock
+    (let ((romacs-jabber-accounts nil) (seen nil) (ok nil))
+      (romacs-jabber-test--start-daemon
+       sock "ep-1"
+       (lambda (c msg)
+         (push (gethash "method" msg) seen)
+         (romacs-jabber-test--send c "id" (gethash "id" msg) "result" t)))
+      (romacs-jabber-rpc-request "accounts.status" nil (lambda (r _e) (setq ok r)))
+      (should (romacs-jabber-test--wait (lambda () ok)))
+      (should (equal seen '("accounts.status"))))))
+
+(ert-deftest romacs-jabber-rpc-drop-reconnect-and-explicit-close-hooks ()
+  "Drops from ready run disconnect hooks, reconnects run reconnect hooks, close runs neither."
+  (romacs-jabber-test--with-socket sock
+    (let* ((drops 0) (reconnects 0) (inflight nil) (closed nil)
+           (romacs-jabber-accounts nil)
+           (romacs-jabber-disconnect-functions (list (lambda () (cl-incf drops))))
+           (romacs-jabber-reconnect-functions (list (lambda () (cl-incf reconnects))))
+           (server1 (romacs-jabber-test--start-daemon sock "ep-1" #'ignore)))
+      (romacs-jabber-rpc-connect)
+      (should (romacs-jabber-test--wait #'romacs-jabber-rpc-connected-p))
+      (should (= reconnects 0))
+      (romacs-jabber-rpc-request "slow" nil (lambda (_r e) (setq inflight e)))
+      (romacs-jabber-test--stop-daemon server1)
+      (delete-file sock)
+      (should (romacs-jabber-test--wait (lambda () inflight)))
+      (should (equal (romacs-jabber-rpc-error-kind inflight) "disconnected"))
+      (should (= drops 1))
+      (romacs-jabber-test--start-daemon sock "ep-2" #'ignore)
+      (should (romacs-jabber-test--wait
+               (lambda () (and (romacs-jabber-rpc-connected-p) (= reconnects 1)))))
+      (should (equal (romacs-service-epoch 'jabber) "ep-2"))
+      (romacs-jabber-rpc-request "slow" nil (lambda (_r e) (setq closed e)))
+      (romacs-jabber-rpc-close)
+      (should (equal (romacs-jabber-rpc-error-kind closed) "closed"))
+      (should-not (romacs-jabber-rpc-connected-p))
+      (should (= drops 1))
+      (should-not romacs-jabber-rpc--was-connected))))
+
+(ert-deftest romacs-jabber-rpc-service-spec-and-missing-daemon ()
+  "The spec uses the jabber socket, no daemon flags and the supervise option;
+a daemon that cannot be found or reached is a `user-error' naming the fix."
+  (romacs-jabber-test--with-socket sock
+    (should-not (romacs-jabber-rpc-connected-p))
+    (should-not (romacs-service-get 'jabber))
+    (let* ((romacs-jabber-service-supervise 'child)
+           (svc (romacs-jabber-rpc--service))
+           (spec (romacs-service-spec svc)))
+      (should (eq (romacs-service-spec-supervise spec) 'child))
+      (should (equal (romacs-service-socket-path svc) sock))
+      (should (null (romacs-service-core-argv spec sock)))
+      (customize-set-variable 'romacs-jabber-service-supervise 'external)
+      (should-not (eq (romacs-service-get 'jabber) svc))
+      (should (eq (romacs-service-spec-supervise (romacs-service-spec (romacs-service-get 'jabber)))
+                  'external)))
+    (let ((err (should-error (romacs-jabber-rpc-connect) :type 'user-error)))
+      (should (string-match-p "not running" (cadr err))))
+    (let* ((empty (make-temp-file "rj-empty-" t))
+           (process-environment (append (list (concat "XDG_DATA_HOME=" empty)
+                                              (concat "XDG_DATA_DIRS=" empty))
+                                        process-environment))
+           (exec-path nil)
+           (romacs-jabber-program nil)
+           (romacs-jabber-rpc--lib-dir nil))
+      (unwind-protect
+          (progn
+            (customize-set-variable 'romacs-jabber-service-supervise 'child)
+            (let ((err (should-error (romacs-jabber-rpc-connect) :type 'user-error)))
+              (should (string-match-p "make build" (cadr err)))))
+        (delete-directory empty t)))))
 
 (ert-deftest romacs-jabber-sent-persist-failed-never-restores-or-retries ()
   "A `sent_persist_failed' RPC error must not restore composer text or leave recipient on retry list."

@@ -27,7 +27,7 @@ Before making architectural, protocol, or UI changes, read `CONTRACT.md` and `do
 
 ## Workflow & verification
 
-- **Elisp tests:** `make test-elisp` (uses `romacs` on `PATH` or `ROMACS=...`).
+- **Elisp tests:** `make test-elisp` (uses `romacs` on `PATH` or `ROMACS=...`; add `ELISP_LOAD_PATH=<romacs>/lisp/session` when the binary does not ship `romacs-service`).
 - **Elixir tests:** `make test-elixir` (or `nix develop --no-write-lock-file --command make test-elixir`).
 - **Daemon release build:** `nix develop --no-write-lock-file --command make build` after any `daemon/` change.
 - **Visual checks:** for UI changes, capture dark and light themes with `test/capture_ui.py --out DIR` (set `ROMACS_HEADLESS` or pass `--headless` / have `romacs-headless` on `PATH`) using realistic wrapping paragraphs, inline upload URLs, and nested `>>`/`>` quotes, and inspect the rendered PNGs.

@@ -1,27 +1,22 @@
-;;; romacs-jabber-rpc.el --- Async NDJSON JSON-RPC client for romacs-jabber  -*- lexical-binding: t; -*-
+;;; romacs-jabber-rpc.el --- JSON-RPC client for romacs-jabber  -*- lexical-binding: t; -*-
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; Author: Thanos Apollo <public@thanosapollo.org>
 
 ;;; Commentary:
-;; Non-blocking AF_UNIX NDJSON JSON-RPC 2.0 client speaking PROTOCOL.md to the
-;; Elixir/BEAM `romacs-jabber' service.  Follows CONTRACT.md: discovers a live
-;; socket or spawns the daemon detached, never blocks the main VM, and routes
-;; push events to Lisp subscribers.
+;; Thin adapter from romacs-jabber's callback API onto Romacs's shared
+;; `romacs-service' client (CONTRACT.md).  `romacs-service' owns the
+;; AF_UNIX socket, NDJSON framing, the `hello' handshake, the cold-start
+;; request queue, deadlines and backoff reconnect; this file only supplies
+;; the service spec, the `accounts.configure' readiness gate, JSON null
+;; mapping and the romacs-jabber hooks.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'subr-x)
-(require 'json)
 (require 'auth-source)
-
-(declare-function romacs-agent-rpc-make "romacs-agent-rpc" (process &optional data))
-(declare-function romacs-agent-rpc-live-p "romacs-agent-rpc" (rpc))
-(declare-function romacs-agent-rpc-lines "romacs-agent-rpc" (rpc frames))
-(declare-function romacs-agent-rpc-send "romacs-agent-rpc" (rpc message))
-(declare-function romacs-agent-rpc-close "romacs-agent-rpc" (rpc))
-(declare-function romacs-layer-notify "romacs-layer" (text &optional kind))
+(require 'romacs-service)
 
 (defvar romacs-jabber-program nil
   "Path to the `romacs-jabber-daemon' executable, or nil to auto-detect.")
@@ -54,40 +49,45 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
   "Hook run with no arguments after reconnecting to the daemon.")
 
 (defvar romacs-jabber-disconnect-functions nil
-  "Hook run with no arguments when the daemon socket drops.")
+  "Hook run with no arguments when a ready daemon connection drops.")
 
-(defconst romacs-jabber-rpc--retry-interval 0.1
-  "Seconds between async socket connect retries while daemon starts.")
-
-(defconst romacs-jabber-rpc--retry-max 150
-  "Maximum socket retries (~15s) while waiting for BEAM release boot.")
-
-(defconst romacs-jabber-rpc--max-line (* 1024 1024)
-  "Maximum NDJSON frame size in bytes.")
-
-(cl-defstruct (romacs-jabber-rpc--conn (:constructor romacs-jabber-rpc--conn-make) (:copier nil))
-  "State of the single non-blocking Unix socket connection to the daemon."
-  process rpc ready hello db-path epoch
-  (next-id 0)
-  (pending (make-hash-table :test #'eql))
-  (buffer "")
-  queued retry-timer (retry-left 0) spawned)
-
-(defvar romacs-jabber-rpc--conn nil
-  "Active `romacs-jabber-rpc--conn' instance, or nil.")
+(defconst romacs-jabber-rpc--service-name 'jabber
+  "Name of the romacs-jabber daemon in the `romacs-service' registry.")
 
 (defvar romacs-jabber-rpc--was-connected nil
-  "Non-nil once a connection completed `hello' before a drop.")
-
-(defvar romacs-jabber-rpc--reconnect-timer nil
-  "Timer scheduling async daemon reconnect after an unexpected drop.")
-
-(defvar romacs-jabber-rpc--reconnect-delay 0.5
-  "Current backoff seconds before attempting reconnect.")
+  "Non-nil once the daemon connection reached `ready' since the last close.")
 
 (defvar romacs-jabber-rpc--lib-dir
   (and load-file-name (file-name-directory load-file-name))
   "Directory containing `romacs-jabber-rpc.el' for sibling daemon discovery.")
+
+(defun romacs-jabber-rpc--set-and-reregister (symbol value)
+  "Set SYMBOL to VALUE and re-register the daemon service if registered."
+  (set-default symbol value)
+  (when (romacs-service-get romacs-jabber-rpc--service-name)
+    (romacs-jabber-rpc--register)))
+
+(defcustom romacs-jabber-service-supervise 'child
+  "How Romacs runs the `romacs-jabber' daemon.
+`child' starts the daemon as a session-owned child process when no live
+socket answers; `external' only connects to a daemon the user runs (for
+example a `systemd --user' unit).  Either way a live socket is used first.
+Other values are passed through to `romacs-service' as its `:supervise'."
+  :type '(choice (const :tag "Session-owned child process" child)
+                 (const :tag "User-managed daemon" external)
+                 (symbol :tag "Other romacs-service mode"))
+  :initialize #'custom-initialize-default
+  :set #'romacs-jabber-rpc--set-and-reregister
+  :group 'romacs-jabber)
+
+(defcustom romacs-jabber-request-timeout nil
+  "Seconds before an unanswered daemon request fails, or nil for no limit.
+Queued requests count from when they were queued.  The default is nil
+because some calls, such as `history.import', reply only when done."
+  :type '(choice (const :tag "No limit" nil) number)
+  :initialize #'custom-initialize-default
+  :set #'romacs-jabber-rpc--set-and-reregister
+  :group 'romacs-jabber)
 
 ;;; Paths & JSON helpers
 
@@ -113,7 +113,8 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
      (t nil))))
 
 (defun romacs-jabber-rpc-object (&rest pairs)
-  "Construct a JSON object hash table from alternating string keys and values."
+  "Construct a JSON object hash table from alternating string keys and values.
+Pairs whose value is `:omit' are left out."
   (let ((ht (make-hash-table :test #'equal)))
     (cl-loop for (k v) on pairs by #'cddr
              when (not (eq v :omit))
@@ -127,22 +128,35 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
    "message" message
    "data" (romacs-jabber-rpc-object "kind" kind)))
 
-(defun romacs-jabber-rpc--parse-line (line)
-  "Parse UTF-8 JSON LINE into a hash table, or nil if invalid."
-  (let* ((str (if (multibyte-string-p line)
-                  line
-                (decode-coding-string line 'utf-8)))
-         (obj (ignore-errors
-                (json-parse-string str
-                                   :object-type 'hash-table
-                                   :array-type 'list
-                                   :null-object nil
-                                   :false-object :false))))
-    (and (hash-table-p obj) obj)))
+(defun romacs-jabber-rpc--wire-value (value)
+  "Return a copy of VALUE for `json-serialize' with nil sent as JSON null.
+Recurses into hash tables and vectors; leaves VALUE itself untouched."
+  (cond
+   ((null value) :null)
+   ((hash-table-p value)
+    (let ((copy (make-hash-table :test #'equal :size (hash-table-count value))))
+      (maphash (lambda (k v) (puthash k (romacs-jabber-rpc--wire-value v) copy)) value)
+      copy))
+   ((vectorp value) (vconcat (mapcar #'romacs-jabber-rpc--wire-value value)))
+   (t value)))
 
-(defun romacs-jabber-rpc--encode (obj)
-  "Serialize OBJ as a single UTF-8 NDJSON line."
-  (concat (json-serialize obj :null-object nil :false-object :false) "\n"))
+(defun romacs-jabber-rpc--wire-params (params)
+  "Return request PARAMS ready for the wire, or nil when PARAMS is nil."
+  (and params (romacs-jabber-rpc--wire-value params)))
+
+(defun romacs-jabber-rpc--from-wire (value)
+  "Return freshly decoded JSON VALUE with JSON null (`:null') as nil.
+Rewrites hash tables and lists in place: VALUE must be owned by the caller."
+  (cond
+   ((eq value :null) nil)
+   ((hash-table-p value)
+    (maphash (lambda (k v) (puthash k (romacs-jabber-rpc--from-wire v) value)) value)
+    value)
+   ((consp value)
+    (cl-loop for cell on value
+             do (setcar cell (romacs-jabber-rpc--from-wire (car cell))))
+    value)
+   (t value)))
 
 ;;; Account config expansion
 
@@ -230,267 +244,149 @@ settings fail loudly rather than silently falling back to direct TCP."
    "accounts"
    (vconcat (mapcar #'romacs-jabber-rpc--account-wire romacs-jabber-accounts))))
 
-;;; Connection lifecycle
+;;; Errors
 
-(defun romacs-jabber-rpc-connected-p ()
-  "Return non-nil when connected to the daemon and `hello' was received."
-  (and romacs-jabber-rpc--conn
-       (romacs-jabber-rpc--conn-ready romacs-jabber-rpc--conn)
-       (process-live-p (romacs-jabber-rpc--conn-process romacs-jabber-rpc--conn))))
-
-(defun romacs-jabber-rpc--fail-callbacks (callbacks err)
-  "Invoke each function in CALLBACKS with nil and ERR."
-  (dolist (cb callbacks)
-    (when (functionp cb)
-      (ignore-errors (funcall cb nil err)))))
-
-(defun romacs-jabber-rpc--teardown (conn &optional err)
-  "Close CONN's socket, cancel retries, and fail pending callbacks with ERR."
-  (when-let* ((timer (romacs-jabber-rpc--conn-retry-timer conn)))
-    (cancel-timer timer)
-    (setf (romacs-jabber-rpc--conn-retry-timer conn) nil))
-  (let ((queued (mapcar #'caddr (nreverse (romacs-jabber-rpc--conn-queued conn))))
-        (pending (hash-table-values (romacs-jabber-rpc--conn-pending conn))))
-    (setf (romacs-jabber-rpc--conn-queued conn) nil)
-    (clrhash (romacs-jabber-rpc--conn-pending conn))
-    (cond
-     ((romacs-jabber-rpc--conn-rpc conn)
-      (romacs-agent-rpc-close (romacs-jabber-rpc--conn-rpc conn)))
-     ((process-live-p (romacs-jabber-rpc--conn-process conn))
-      (delete-process (romacs-jabber-rpc--conn-process conn))))
-    (romacs-jabber-rpc--fail-callbacks
-     (append pending queued)
-     (or err (romacs-jabber-rpc--error "disconnected" "Jabber daemon disconnected")))))
-
-(defun romacs-jabber-rpc-close ()
-  "Explicitly close the daemon socket without scheduling auto-reconnect."
-  (when romacs-jabber-rpc--reconnect-timer
-    (cancel-timer romacs-jabber-rpc--reconnect-timer)
-    (setq romacs-jabber-rpc--reconnect-timer nil))
-  (setq romacs-jabber-rpc--was-connected nil
-        romacs-jabber-rpc--reconnect-delay 0.5)
-  (when-let* ((conn romacs-jabber-rpc--conn))
-    (setq romacs-jabber-rpc--conn nil)
-    (romacs-jabber-rpc--teardown conn)))
-
-(defun romacs-jabber-rpc--spawn-daemon ()
-  "Start `romacs-jabber-daemon' detached without blocking the command loop."
-  (if-let* ((program (romacs-jabber-rpc--program)))
-      (let ((cmd (if (executable-find "setsid")
-                     (list "setsid" "--fork" program)
-                   (list program))))
-        (ignore-errors
-          (make-process :name "romacs-jabber-daemon"
-                        :command cmd
-                        :connection-type 'pipe
-                        :noquery t
-                        :buffer nil
-                        :sentinel #'ignore))
-        t)
-    nil))
-
-(defun romacs-jabber-rpc--try-socket (conn)
-  "Try opening the local Unix socket for CONN; return non-nil on success."
-  (let ((socket (romacs-jabber-rpc-socket-path)))
-    (condition-case nil
-        (let* ((use-agent-rpc (and (require 'romacs-agent-rpc nil t)
-                                   (fboundp 'romacs-agent-rpc-make)))
-               (proc (make-network-process
-                      :name "romacs-jabber-rpc"
-                      :family 'local
-                      :service socket
-                      :noquery t
-                      :coding 'no-conversion
-                      :filter #'romacs-jabber-rpc--filter
-                      :sentinel #'romacs-jabber-rpc--sentinel)))
-          (process-put proc 'romacs-jabber-conn conn)
-          (setf (romacs-jabber-rpc--conn-process conn) proc)
-          (when use-agent-rpc
-            (setf (romacs-jabber-rpc--conn-rpc conn) (romacs-agent-rpc-make proc conn)))
-          t)
-      (error nil))))
-
-(defun romacs-jabber-rpc--retry-connect ()
-  "Async timer callback retrying socket connection while daemon boots."
-  (when-let* ((conn romacs-jabber-rpc--conn))
-    (setf (romacs-jabber-rpc--conn-retry-timer conn) nil)
-    (cond
-     ((romacs-jabber-rpc--try-socket conn) nil)
-     ((> (romacs-jabber-rpc--conn-retry-left conn) 0)
-      (cl-decf (romacs-jabber-rpc--conn-retry-left conn))
-      (setf (romacs-jabber-rpc--conn-retry-timer conn)
-            (run-at-time romacs-jabber-rpc--retry-interval nil
-                         #'romacs-jabber-rpc--retry-connect)))
-     (t
-      (let ((queued (mapcar #'caddr (nreverse (romacs-jabber-rpc--conn-queued conn)))))
-        (setf (romacs-jabber-rpc--conn-queued conn) nil)
-        (setq romacs-jabber-rpc--conn nil)
-        (romacs-jabber-rpc--fail-callbacks
-         queued
-         (romacs-jabber-rpc--error
-          "unavailable"
-          "romacs-jabber daemon did not answer; run `make build' in romacs-jabber")))))))
+(defun romacs-jabber-rpc--plist-error-p (err)
+  "Return non-nil when ERR is a `romacs-service' error plist."
+  (and (consp err) (keywordp (car err))))
 
 (defun romacs-jabber-rpc-error-message (err)
-  "Extract a human-readable message string from RPC error ERR of any type."
+  "Extract a human-readable message string from RPC error ERR of any type.
+ERR may be a JSON-RPC error hash table, a `romacs-service' error plist
+\(:kind KIND :message MESSAGE), a string or any other object."
   (cond
    ((hash-table-p err) (format "%s" (or (gethash "message" err) (gethash "code" err) err)))
+   ((romacs-jabber-rpc--plist-error-p err)
+    (format "%s" (or (plist-get err :message) (plist-get err :kind) err)))
    ((stringp err) err)
    (t (format "%s" err))))
 
 (defun romacs-jabber-rpc-error-kind (err)
-  "Return the daemon error kind string from RPC error ERR, or nil."
-  (when (hash-table-p err)
+  "Return the error kind string from RPC error ERR, or nil.
+Daemon errors carry it in `data.kind'; `romacs-service' errors in `:kind'."
+  (cond
+   ((hash-table-p err)
     (let ((data (gethash "data" err)))
-      (and (hash-table-p data) (gethash "kind" data)))))
+      (and (hash-table-p data) (gethash "kind" data))))
+   ((romacs-jabber-rpc--plist-error-p err)
+    (let ((kind (plist-get err :kind)))
+      (if (symbolp kind) (and kind (symbol-name kind)) kind)))))
+
+;;; Service spec & callbacks
+
+(defun romacs-jabber-rpc--lifecycle-hook (old new was-ready)
+  "Return the hook to run when the daemon moves from phase OLD to NEW.
+WAS-READY is non-nil when an earlier connection reached `ready'."
+  (cond
+   ((and (eq new 'ready) was-ready) 'romacs-jabber-reconnect-functions)
+   ((and (eq old 'ready) (memq new '(reconnecting failed)))
+    'romacs-jabber-disconnect-functions)))
+
+(defun romacs-jabber-rpc--on-state (_svc old new)
+  "Run romacs-jabber lifecycle hooks for a service move from OLD to NEW."
+  (let ((hook (romacs-jabber-rpc--lifecycle-hook old new romacs-jabber-rpc--was-connected)))
+    (when (eq new 'ready)
+      (setq romacs-jabber-rpc--was-connected t))
+    (when hook
+      (run-hooks hook))))
+
+(defun romacs-jabber-rpc--on-event (_svc method params)
+  "Run `romacs-jabber-event-functions' for daemon push METHOD with PARAMS."
+  (run-hook-with-args 'romacs-jabber-event-functions
+                      method
+                      (or (romacs-jabber-rpc--from-wire params) (romacs-jabber-rpc-object))))
+
+(defun romacs-jabber-rpc--on-hello (svc _hello done)
+  "Gate SVC readiness on `accounts.configure', then call DONE.
+With no `romacs-jabber-accounts' the service is ready at once, so queued
+requests never race ahead of the daemon's account supervisors."
+  (if (null romacs-jabber-accounts)
+      (funcall done t)
+    (romacs-service-handshake-request
+     svc "accounts.configure"
+     (romacs-jabber-rpc--wire-params (romacs-jabber-rpc-configure-params))
+     (lambda (_result) (funcall done t))
+     (lambda (err)
+       (let ((msg (romacs-jabber-rpc-error-message err)))
+         (message "romacs-jabber configure failed: %s" msg)
+         (funcall done nil msg))))))
+
+(defun romacs-jabber-rpc--register ()
+  "Register the romacs-jabber daemon with `romacs-service' and return it."
+  (romacs-service-register
+   romacs-jabber-rpc--service-name
+   :description "XMPP chat daemon (romacs-jabber)"
+   :socket-option #'romacs-jabber-rpc-socket-path
+   :program "romacs-jabber-daemon"
+   :program-option #'romacs-jabber-rpc--program
+   ;; `bin/romacs-jabber-daemon' takes no flags: the daemon reads
+   ;; `ROMACS_JABBER_SOCKET' or the same default as `romacs-jabber-rpc-socket-path'.
+   :args (lambda (_socket) nil)
+   :supervise romacs-jabber-service-supervise
+   :backoff-min 0.25
+   :backoff-max 10.0
+   :request-timeout romacs-jabber-request-timeout
+   :on-hello #'romacs-jabber-rpc--on-hello
+   :on-event #'romacs-jabber-rpc--on-event
+   :on-state #'romacs-jabber-rpc--on-state
+   :install-hint "run `make build' in romacs-jabber or set `romacs-jabber-program'"))
+
+(defun romacs-jabber-rpc--service ()
+  "Return the registered romacs-jabber service, registering it on first use."
+  (or (romacs-service-get romacs-jabber-rpc--service-name)
+      (romacs-jabber-rpc--register)))
+
+;;; Connection lifecycle & requests
+
+(defun romacs-jabber-rpc-connected-p ()
+  "Return non-nil when connected to the daemon and it is ready for requests."
+  (when-let* ((svc (romacs-service-get romacs-jabber-rpc--service-name)))
+    (romacs-service-connected-p svc)))
+
+(defun romacs-jabber-rpc--connect-failure (status)
+  "Return the error message when service STATUS shows a failed connect, else nil."
+  (when (eq (plist-get status :phase) 'failed)
+    (romacs-jabber-rpc-error-message (plist-get status :last-error))))
 
 (defun romacs-jabber-rpc-connect ()
-  "Ensure a non-blocking connection to the `romacs-jabber' daemon is active."
-  (if (and romacs-jabber-rpc--conn
-           (or (and (romacs-jabber-rpc--conn-process romacs-jabber-rpc--conn)
-                    (process-live-p (romacs-jabber-rpc--conn-process romacs-jabber-rpc--conn)))
-               (romacs-jabber-rpc--conn-retry-timer romacs-jabber-rpc--conn)))
-      romacs-jabber-rpc--conn
-    (let ((conn (romacs-jabber-rpc--conn-make)))
-      (setq romacs-jabber-rpc--conn conn)
-      (unless (romacs-jabber-rpc--try-socket conn)
-        (unless (romacs-jabber-rpc--spawn-daemon)
-          (setq romacs-jabber-rpc--conn nil)
-          (user-error "romacs-jabber-daemon not found; set `romacs-jabber-program' or run `make build'"))
-        (setf (romacs-jabber-rpc--conn-spawned conn) t
-              (romacs-jabber-rpc--conn-retry-left conn) romacs-jabber-rpc--retry-max
-              (romacs-jabber-rpc--conn-retry-timer conn)
-              (run-at-time romacs-jabber-rpc--retry-interval nil
-                           #'romacs-jabber-rpc--retry-connect)))
-      conn)))
+  "Ensure a non-blocking connection to the `romacs-jabber' daemon is active.
+Signal a `user-error' when the daemon cannot be found or started."
+  (let ((svc (romacs-jabber-rpc--service)))
+    (romacs-service-connect svc)
+    (when-let* ((msg (romacs-jabber-rpc--connect-failure (romacs-service-status svc))))
+      (user-error "%s" msg))
+    svc))
 
-(defun romacs-jabber-rpc--write (conn obj)
-  "Write JSON object OBJ to CONN without blocking."
-  (if-let* ((rpc (romacs-jabber-rpc--conn-rpc conn)))
-      (romacs-agent-rpc-send rpc obj)
-    (let ((proc (romacs-jabber-rpc--conn-process conn)))
-      (when (process-live-p proc)
-        (process-send-string proc (encode-coding-string (romacs-jabber-rpc--encode obj) 'utf-8))))))
+(defun romacs-jabber-rpc-close ()
+  "Explicitly close the daemon socket without scheduling auto-reconnect.
+Pending and queued requests fail; a session-owned daemon keeps running."
+  (setq romacs-jabber-rpc--was-connected nil)
+  (when-let* ((svc (romacs-service-get romacs-jabber-rpc--service-name)))
+    (romacs-service-close svc)))
 
-(defun romacs-jabber-rpc--dispatch (conn method params callback)
-  "Send JSON-RPC request METHOD with PARAMS on CONN and record CALLBACK."
-  (let ((id (cl-incf (romacs-jabber-rpc--conn-next-id conn))))
-    (when callback
-      (puthash id callback (romacs-jabber-rpc--conn-pending conn)))
-    (romacs-jabber-rpc--write
-     conn
-     (romacs-jabber-rpc-object
-      "jsonrpc" "2.0"
-      "id" id
-      "method" method
-      "params" (or params (romacs-jabber-rpc-object))))
-    id))
+(defun romacs-jabber-rpc--on-ok (callback)
+  "Adapt 2-argument CALLBACK to a `romacs-service' success handler."
+  (when callback
+    (lambda (result)
+      (funcall callback (romacs-jabber-rpc--from-wire result) nil))))
+
+(defun romacs-jabber-rpc--on-err (callback)
+  "Adapt 2-argument CALLBACK to a `romacs-service' error handler."
+  (when callback
+    (lambda (err)
+      (funcall callback nil (if (hash-table-p err) (romacs-jabber-rpc--from-wire err) err)))))
 
 (defun romacs-jabber-rpc-request (method &optional params callback)
-  "Send async JSON-RPC request METHOD with PARAMS; call CALLBACK with (RESULT ERR)."
-  (let ((conn (romacs-jabber-rpc-connect)))
-    (if (romacs-jabber-rpc-connected-p)
-        (romacs-jabber-rpc--dispatch conn method params callback)
-      (push (list method params callback) (romacs-jabber-rpc--conn-queued conn))
-      nil)))
-
-(defun romacs-jabber-rpc--flush-queued (conn reconnected)
-  "Mark CONN ready, flush all queued RPC requests, and run reconnect hooks."
-  (setf (romacs-jabber-rpc--conn-ready conn) t)
-  (let ((queued (nreverse (romacs-jabber-rpc--conn-queued conn))))
-    (setf (romacs-jabber-rpc--conn-queued conn) nil)
-    (dolist (req queued)
-      (romacs-jabber-rpc--dispatch conn (nth 0 req) (nth 1 req) (nth 2 req))))
-  (when reconnected
-    (run-hooks 'romacs-jabber-reconnect-functions)))
-
-(defun romacs-jabber-rpc--handle-hello (conn msg)
-  "Complete handshake on CONN from HELLO message MSG and flush queued requests."
-  (let ((reconnected romacs-jabber-rpc--was-connected))
-    (setf (romacs-jabber-rpc--conn-hello conn) msg
-          (romacs-jabber-rpc--conn-db-path conn) (gethash "db" msg)
-          (romacs-jabber-rpc--conn-epoch conn) (gethash "epoch" msg))
-    ;; Gate queued requests on `accounts.configure' completion so cold-start
-    ;; calls never race ahead of account supervisor startup.
-    (if romacs-jabber-accounts
-        (romacs-jabber-rpc--dispatch
-         conn "accounts.configure" (romacs-jabber-rpc-configure-params)
-         (lambda (_res err)
-           (if err
-               (progn
-                 (message "romacs-jabber configure failed: %s" (romacs-jabber-rpc-error-message err))
-                 (when (eq conn romacs-jabber-rpc--conn)
-                   (setq romacs-jabber-rpc--conn nil))
-                 (romacs-jabber-rpc--teardown conn err))
-             (setq romacs-jabber-rpc--was-connected t
-                   romacs-jabber-rpc--reconnect-delay 0.5)
-             (romacs-jabber-rpc--flush-queued conn reconnected))))
-      (setq romacs-jabber-rpc--was-connected t
-            romacs-jabber-rpc--reconnect-delay 0.5)
-      (romacs-jabber-rpc--flush-queued conn reconnected))))
-
-(defun romacs-jabber-rpc--receive (conn msg)
-  "Route parsed JSON hash table MSG received on CONN."
-  (let ((id (gethash "id" msg))
-        (method (gethash "method" msg)))
-    (cond
-     ((gethash "hello" msg)
-      (romacs-jabber-rpc--handle-hello conn msg))
-     ((integerp id)
-      (when-let* ((cb (gethash id (romacs-jabber-rpc--conn-pending conn))))
-        (remhash id (romacs-jabber-rpc--conn-pending conn))
-        (funcall cb (gethash "result" msg) (gethash "error" msg))))
-     ((stringp method)
-      (run-hook-with-args 'romacs-jabber-event-functions
+  "Send async JSON-RPC request METHOD with PARAMS; call CALLBACK with (RESULT ERR).
+Requests made before the daemon is ready are queued and connect it.
+ERR is a JSON-RPC error hash table or a `romacs-service' error plist;
+read it with `romacs-jabber-rpc-error-message' and
+`romacs-jabber-rpc-error-kind'.  Return the request id once sent, or nil."
+  (romacs-service-request (romacs-jabber-rpc--service)
                           method
-                          (or (gethash "params" msg) (romacs-jabber-rpc-object)))))))
-
-(defun romacs-jabber-rpc--extract-lines (conn chunk)
-  "Extract complete NDJSON lines from CHUNK on CONN, returning list or `over'."
-  (if-let* ((rpc (romacs-jabber-rpc--conn-rpc conn)))
-      (romacs-agent-rpc-lines rpc chunk)
-    (let* ((combined (concat (romacs-jabber-rpc--conn-buffer conn) chunk))
-           (parts (split-string combined "\n"))
-           (tail (car (last parts)))
-           (complete (butlast parts)))
-      (if (> (string-bytes tail) romacs-jabber-rpc--max-line)
-          'over
-        (setf (romacs-jabber-rpc--conn-buffer conn) tail)
-        (cl-remove-if #'string-empty-p complete)))))
-
-(defun romacs-jabber-rpc--drop (conn)
-  "Handle an unexpected disconnect on CONN and schedule backoff reconnect."
-  (when (eq conn romacs-jabber-rpc--conn)
-    (setq romacs-jabber-rpc--conn nil)
-    (romacs-jabber-rpc--teardown conn)
-    (run-hooks 'romacs-jabber-disconnect-functions)
-    (when (and romacs-jabber-rpc--was-connected (not romacs-jabber-rpc--reconnect-timer))
-      (let ((delay romacs-jabber-rpc--reconnect-delay))
-        (setq romacs-jabber-rpc--reconnect-delay (min 10.0 (* 2.0 delay))
-              romacs-jabber-rpc--reconnect-timer
-              (run-at-time delay nil #'romacs-jabber-rpc--do-reconnect))))))
-
-(defun romacs-jabber-rpc--do-reconnect ()
-  "Reconnect timer callback."
-  (setq romacs-jabber-rpc--reconnect-timer nil)
-  (unless (romacs-jabber-rpc-connected-p)
-    (ignore-errors (romacs-jabber-rpc-connect))))
-
-(defun romacs-jabber-rpc--filter (process chunk)
-  "Process filter for `romacs-jabber-rpc' socket PROCESS receiving CHUNK."
-  (when-let* ((conn (process-get process 'romacs-jabber-conn)))
-    (let ((lines (romacs-jabber-rpc--extract-lines conn chunk)))
-      (if (eq lines 'over)
-          (romacs-jabber-rpc--drop conn)
-        (dolist (line lines)
-          (when-let* ((msg (romacs-jabber-rpc--parse-line line)))
-            (romacs-jabber-rpc--receive conn msg)))))))
-
-(defun romacs-jabber-rpc--sentinel (process _event)
-  "Process sentinel for `romacs-jabber-rpc' socket PROCESS."
-  (unless (process-live-p process)
-    (when-let* ((conn (process-get process 'romacs-jabber-conn)))
-      (romacs-jabber-rpc--drop conn))))
+                          (romacs-jabber-rpc--wire-params params)
+                          (romacs-jabber-rpc--on-ok callback)
+                          (romacs-jabber-rpc--on-err callback)))
 
 (provide 'romacs-jabber-rpc)
 ;;; romacs-jabber-rpc.el ends here
