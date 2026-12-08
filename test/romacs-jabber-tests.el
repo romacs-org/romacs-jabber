@@ -1470,7 +1470,7 @@ keeps the previous value."
 (ert-deftest romacs-jabber-rpc-supervise-goes-through-romacs-service ()
   "A supervise change reaches the service only through
 `romacs-service-set-supervise': refused while live, applied on close."
-  (should (fboundp 'romacs-service-set-supervise))
+  (skip-unless (fboundp 'romacs-service-set-supervise))
   (romacs-jabber-test--with-socket sock
     (let* ((romacs-jabber-accounts nil) (calls nil)
            (set-supervise (symbol-function 'romacs-service-set-supervise)))

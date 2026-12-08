@@ -77,7 +77,11 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
 
 (defun romacs-jabber-rpc--valid-supervise (mode)
   "Return supervise MODE as `romacs-service' accepts it, or signal an error."
-  (romacs-service-core-check-supervise mode romacs-jabber-rpc--service-name))
+  (if (fboundp 'romacs-service-core-check-supervise)
+      (romacs-service-core-check-supervise mode romacs-jabber-rpc--service-name)
+    ;; A Romacs before `romacs-service-core-check-supervise'.
+    (romacs-service-spec-supervise
+     (romacs-service-core-make-spec romacs-jabber-rpc--service-name (list :supervise mode)))))
 
 (defun romacs-jabber-rpc--default-supervise ()
   "`keeper' when this session may run a keeper, else `child'.
@@ -397,7 +401,22 @@ requests never race ahead of the daemon's account supervisors."
 and `romacs-service-restart' (as `M-x romacs-services' calls them) use it,
 and stops the daemon SVC ran under its old mode; a live connection keeps
 its mode until it stops, when `romacs-jabber-rpc--on-state' calls this."
-  (romacs-service-set-supervise svc romacs-jabber-service-supervise))
+  (if (fboundp 'romacs-service-set-supervise)
+      (romacs-service-set-supervise svc romacs-jabber-service-supervise)
+    (romacs-jabber-rpc--sync-supervise-in-place svc)))
+
+(defun romacs-jabber-rpc--sync-supervise-in-place (svc)
+  "Set SVC's mode in its spec for a Romacs before `romacs-service-set-supervise'.
+Only while SVC is stopped or failed; leaving `child' stops its child."
+  (let* ((spec (romacs-service-spec svc))
+         (old (romacs-service-spec-supervise spec)))
+    (when (and (memq (plist-get (romacs-service-status svc) :phase) '(stopped failed))
+               (not (eq old romacs-jabber-service-supervise)))
+      (setf (romacs-service-spec-supervise spec)
+            (romacs-jabber-rpc--valid-supervise romacs-jabber-service-supervise))
+      (when-let* ((child (and (eq old 'child) (romacs-service-child-process svc))))
+        (setf (romacs-service-child-process svc) nil)
+        (when (process-live-p child) (delete-process child))))))
 
 (defun romacs-jabber-rpc--service ()
   "Return the romacs-jabber service, registering it on first use."
