@@ -1111,6 +1111,8 @@ The `jabber' service is registered fresh, user-managed, and removed after."
      (romacs-service-unregister 'jabber)
      (unwind-protect
          (progn ,@body)
+       (when (romacs-service-get 'jabber)
+         (romacs-service-close 'jabber t))
        (romacs-service-unregister 'jabber)
        (dolist (server romacs-jabber-test--servers)
          (romacs-jabber-test--stop-daemon server))
@@ -1383,6 +1385,45 @@ calls them, use a supervise mode changed while the connection was live."
       (should (eq (funcall supervise) 'child))
       (romacs-service-connect 'jabber)
       (should (romacs-jabber-test--wait (lambda () (file-exists-p marker)))))))
+
+(ert-deftest romacs-jabber-rpc-leaving-child-retires-the-owned-daemon ()
+  "Switching a live `child' service to `external' and closing it from
+`M-x romacs-services' stops the daemon it started; the next connect does
+not reach that daemon or start another."
+  (romacs-jabber-test--with-socket sock
+    (let* ((launcher (expand-file-name "romacs-jabber-daemon" (file-name-directory sock)))
+           (romacs-jabber-program launcher)
+           (romacs-jabber-service-supervise 'child)
+           (romacs-jabber-accounts nil)
+           (inhibit-message t)
+           (server nil) (child nil))
+      (with-temp-file launcher (insert "#!/bin/sh\nexec sleep 30\n"))
+      (set-file-modes launcher #o755)
+      (romacs-service-connect (romacs-jabber-rpc--service))
+      (setq child (romacs-service-child-process (romacs-service-get 'jabber)))
+      (should (process-live-p child))
+      (setq server (romacs-jabber-test--start-daemon sock "ep-child" #'ignore))
+      (should (romacs-jabber-test--wait #'romacs-jabber-rpc-connected-p))
+      (customize-set-variable 'romacs-jabber-service-supervise 'external)
+      (should (process-live-p child))
+      (romacs-service-close 'jabber)
+      (should (romacs-jabber-test--wait (lambda () (not (process-live-p child)))))
+      (should-not (romacs-service-child-process (romacs-service-get 'jabber)))
+      (should (eq (plist-get (romacs-service-status 'jabber) :supervise) 'external))
+      (romacs-jabber-test--stop-daemon server)
+      (delete-file sock)
+      (romacs-service-connect 'jabber)
+      (should (eq (plist-get (romacs-service-status 'jabber) :phase) 'failed))
+      (should-not (romacs-service-child-process (romacs-service-get 'jabber))))))
+
+(ert-deftest romacs-jabber-rpc-invalid-supervise-is-rejected ()
+  "Customize rejects a supervise mode `romacs-service' does not accept and
+keeps the previous value."
+  (romacs-jabber-test--with-socket _sock
+    (let ((svc (romacs-jabber-rpc--service)))
+      (should-error (customize-set-variable 'romacs-jabber-service-supervise 'no-such-mode))
+      (should (eq romacs-jabber-service-supervise 'external))
+      (should (eq (romacs-service-spec-supervise (romacs-service-spec svc)) 'external)))))
 
 (ert-deftest romacs-jabber-rpc-configure-respects-request-timeout ()
   "An unanswered `accounts.configure' fails the gate after `romacs-jabber-request-timeout'."

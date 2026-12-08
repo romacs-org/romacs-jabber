@@ -71,9 +71,14 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
   (and load-file-name (file-name-directory load-file-name))
   "Directory containing `romacs-jabber-rpc.el' for sibling daemon discovery.")
 
+(defun romacs-jabber-rpc--valid-supervise (mode)
+  "Return supervise MODE as `romacs-service' accepts it, or signal an error."
+  (romacs-service-spec-supervise
+   (romacs-service-core-make-spec romacs-jabber-rpc--service-name (list :supervise mode))))
+
 (defun romacs-jabber-rpc--set-supervise (symbol value)
-  "Set SYMBOL to VALUE and apply it to the daemon service when idle."
-  (set-default symbol value)
+  "Set SYMBOL to VALUE once valid and apply it to the daemon service when idle."
+  (set-default symbol (romacs-jabber-rpc--valid-supervise value))
   (when-let* ((svc (romacs-service-get romacs-jabber-rpc--service-name)))
     (romacs-jabber-rpc--sync-supervise svc)))
 
@@ -373,15 +378,17 @@ requests never race ahead of the daemon's account supervisors."
   "Point SVC at `romacs-jabber-service-supervise' while it is stopped or failed.
 Updates the registered spec in place, so `romacs-service-connect' and
 `romacs-service-restart' (as `M-x romacs-services' calls them) use the new
-mode, while a live connection keeps its mode and child until it stops."
-  (let ((spec (romacs-service-spec svc)))
+mode, while a live connection keeps its mode and child until it stops.
+Leaving `child' stops the daemon SVC started, so the next connect cannot
+reach it under the new mode."
+  (let* ((spec (romacs-service-spec svc))
+         (old (romacs-service-spec-supervise spec)))
     (when (and (memq (plist-get (romacs-service-status svc) :phase) '(stopped failed))
-               (not (eq (romacs-service-spec-supervise spec) romacs-jabber-service-supervise)))
+               (not (eq old romacs-jabber-service-supervise)))
       (setf (romacs-service-spec-supervise spec)
-            (romacs-service-spec-supervise
-             (romacs-service-core-make-spec
-              romacs-jabber-rpc--service-name
-              (list :supervise romacs-jabber-service-supervise)))))))
+            (romacs-jabber-rpc--valid-supervise romacs-jabber-service-supervise))
+      (when (eq old 'child)
+        (romacs-service-close svc t)))))
 
 (defun romacs-jabber-rpc--service ()
   "Return the romacs-jabber service, registering it on first use."
