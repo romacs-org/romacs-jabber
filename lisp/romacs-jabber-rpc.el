@@ -388,7 +388,10 @@ reach it under the new mode."
       (setf (romacs-service-spec-supervise spec)
             (romacs-jabber-rpc--valid-supervise romacs-jabber-service-supervise))
       (when (eq old 'child)
-        (romacs-service-close svc t)))))
+        (when-let* ((child (romacs-service-child-process svc)))
+          (setf (romacs-service-child-process svc) nil)
+          (when (process-live-p child)
+            (delete-process child)))))))
 
 (defun romacs-jabber-rpc--service ()
   "Return the romacs-jabber service, registering it on first use."

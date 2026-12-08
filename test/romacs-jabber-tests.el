@@ -1416,6 +1416,48 @@ not reach that daemon or start another."
       (should (eq (plist-get (romacs-service-status 'jabber) :phase) 'failed))
       (should-not (romacs-service-child-process (romacs-service-get 'jabber))))))
 
+(ert-deftest romacs-jabber-rpc-leaving-child-on-configure-failure-keeps-failed ()
+  "Switching `child' to `external' while configuring retires the child on
+configure failure without overwriting the `failed' phase with `stopped'."
+  (romacs-jabber-test--with-socket sock
+    (let* ((launcher (expand-file-name "romacs-jabber-daemon" (file-name-directory sock)))
+           (romacs-jabber-program launcher)
+           (romacs-jabber-service-supervise 'child)
+           (romacs-jabber-accounts '(("me@example.org" :password "pw")))
+           (inhibit-message t)
+           (server nil) (child nil) (seen-phases nil))
+      (with-temp-file launcher (insert "#!/bin/sh\nexec sleep 30\n"))
+      (set-file-modes launcher #o755)
+      (setq server
+            (romacs-jabber-test--start-daemon
+             sock "ep-fail"
+             (lambda (client msg)
+               (when (equal (gethash "method" msg) "accounts.configure")
+                 (customize-set-variable 'romacs-jabber-service-supervise 'external)
+                 (process-send-string
+                  client
+                  (concat (json-serialize
+                           (romacs-jabber-rpc-object
+                            "jsonrpc" "2.0" "id" (gethash "id" msg)
+                            "error" (romacs-jabber-rpc--error "bad_config" "rejected")))
+                          "\n"))))))
+      (let ((romacs-service-change-hook
+             (list (lambda (svc _old new)
+                     (when (eq svc (romacs-service-get 'jabber))
+                       (push new seen-phases))))))
+        (let ((svc (romacs-jabber-rpc--service)))
+          (setf (romacs-service-child-process svc)
+                (make-process :name "fake-jabber-child" :command (list launcher) :noquery t))
+          (setq child (romacs-service-child-process svc))
+          (romacs-service-connect svc)
+          (should (romacs-jabber-test--wait
+                   (lambda () (eq (plist-get (romacs-service-status svc) :phase) 'failed))))
+          (should (romacs-jabber-test--wait (lambda () (not (process-live-p child)))))
+          (should-not (romacs-service-child-process svc))
+          (should (eq (plist-get (romacs-service-status svc) :phase) 'failed))
+          (should-not (memq 'stopped seen-phases))
+          (should (eq (plist-get (romacs-service-status svc) :supervise) 'external)))))))
+
 (ert-deftest romacs-jabber-rpc-invalid-supervise-is-rejected ()
   "Customize rejects a supervise mode `romacs-service' does not accept and
 keeps the previous value."
