@@ -71,17 +71,25 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
   (and load-file-name (file-name-directory load-file-name))
   "Directory containing `romacs-jabber-rpc.el' for sibling daemon discovery.")
 
+(defun romacs-jabber-rpc--set-supervise (symbol value)
+  "Set SYMBOL to VALUE and apply it to the daemon service when idle."
+  (set-default symbol value)
+  (when-let* ((svc (romacs-service-get romacs-jabber-rpc--service-name)))
+    (romacs-jabber-rpc--sync-supervise svc)))
+
 (defcustom romacs-jabber-service-supervise 'child
   "How Romacs runs the `romacs-jabber' daemon.
 `child' starts the daemon as a session-owned child process when no live
 socket answers; `external' only connects to a daemon the user runs (for
 example a `systemd --user' unit).  Either way a live socket is used first.
 Other values are passed through to `romacs-service' as its `:supervise'.
-A change applies the next time the connection opens after a close; a live
-connection is never torn down for it."
+A change applies at once to a stopped or failed service, and to a live one
+when it next stops; a live connection is never torn down for it."
   :type '(choice (const :tag "Session-owned child process" child)
                  (const :tag "User-managed daemon" external)
                  (symbol :tag "Other romacs-service mode"))
+  :initialize #'custom-initialize-default
+  :set #'romacs-jabber-rpc--set-supervise
   :group 'romacs-jabber)
 
 (defcustom romacs-jabber-request-timeout nil
@@ -310,6 +318,8 @@ A first connect that keeps failing is stopped instead of retried forever."
   (let ((was-ready romacs-jabber-rpc--was-connected))
     (setq romacs-jabber-rpc--was-connected
           (pcase new ('ready t) ('stopped nil) (_ was-ready)))
+    (when (memq new '(stopped failed))
+      (romacs-jabber-rpc--sync-supervise svc))
     (if (romacs-jabber-rpc--cold-start-exhausted-p
          new (plist-get (romacs-service-status svc) :attempt) was-ready
          romacs-jabber-rpc--cold-start-attempts)
@@ -336,7 +346,8 @@ requests never race ahead of the daemon's account supervisors."
      (lambda (err)
        (let ((msg (romacs-jabber-rpc-error-message err)))
          (message "romacs-jabber configure failed: %s" msg)
-         (funcall done nil msg))))))
+         (funcall done nil msg)))
+     romacs-jabber-request-timeout)))
 
 (defun romacs-jabber-rpc--register ()
   "Register the romacs-jabber daemon with `romacs-service' and return it."
@@ -358,21 +369,26 @@ requests never race ahead of the daemon's account supervisors."
    :on-state #'romacs-jabber-rpc--on-state
    :install-hint romacs-jabber-rpc--install-hint))
 
-(defun romacs-jabber-rpc--stale-p (status)
-  "Return non-nil when service STATUS is idle under another supervise mode."
-  (and (memq (plist-get status :phase) '(stopped failed))
-       (not (eq (plist-get status :supervise) romacs-jabber-service-supervise))))
+(defun romacs-jabber-rpc--sync-supervise (svc)
+  "Point SVC at `romacs-jabber-service-supervise' while it is stopped or failed.
+Updates the registered spec in place, so `romacs-service-connect' and
+`romacs-service-restart' (as `M-x romacs-services' calls them) use the new
+mode, while a live connection keeps its mode and child until it stops."
+  (let ((spec (romacs-service-spec svc)))
+    (when (and (memq (plist-get (romacs-service-status svc) :phase) '(stopped failed))
+               (not (eq (romacs-service-spec-supervise spec) romacs-jabber-service-supervise)))
+      (setf (romacs-service-spec-supervise spec)
+            (romacs-service-spec-supervise
+             (romacs-service-core-make-spec
+              romacs-jabber-rpc--service-name
+              (list :supervise romacs-jabber-service-supervise)))))))
 
 (defun romacs-jabber-rpc--service ()
-  "Return the romacs-jabber service, registering it on first use.
-An idle service registered under an older `romacs-jabber-service-supervise'
-is stopped with its child and registered anew."
-  (let ((svc (romacs-service-get romacs-jabber-rpc--service-name)))
-    (cond ((null svc) (romacs-jabber-rpc--register))
-          ((romacs-jabber-rpc--stale-p (romacs-service-status svc))
-           (romacs-service-close svc t)
-           (romacs-jabber-rpc--register))
-          (t svc))))
+  "Return the romacs-jabber service, registering it on first use."
+  (let ((svc (or (romacs-service-get romacs-jabber-rpc--service-name)
+                 (romacs-jabber-rpc--register))))
+    (romacs-jabber-rpc--sync-supervise svc)
+    svc))
 
 ;;; Connection lifecycle & requests
 
