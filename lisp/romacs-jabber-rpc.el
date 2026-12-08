@@ -57,36 +57,39 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
 (defvar romacs-jabber-rpc--was-connected nil
   "Non-nil once the daemon connection reached `ready' since the last close.")
 
+(defconst romacs-jabber-rpc--install-hint
+  "run `make build' in romacs-jabber or set `romacs-jabber-program'"
+  "How to provide a missing or unbuilt daemon.")
+
+(defvar romacs-jabber-rpc--cold-start-attempts 7
+  "Failed attempts before a first connect gives up (about 15s of backoff).")
+
+(defvar romacs-jabber-rpc--abort-error nil
+  "Error plist given to requests failed by an aborted cold start, while aborting.")
+
 (defvar romacs-jabber-rpc--lib-dir
   (and load-file-name (file-name-directory load-file-name))
   "Directory containing `romacs-jabber-rpc.el' for sibling daemon discovery.")
-
-(defun romacs-jabber-rpc--set-and-reregister (symbol value)
-  "Set SYMBOL to VALUE and re-register the daemon service if registered."
-  (set-default symbol value)
-  (when (romacs-service-get romacs-jabber-rpc--service-name)
-    (romacs-jabber-rpc--register)))
 
 (defcustom romacs-jabber-service-supervise 'child
   "How Romacs runs the `romacs-jabber' daemon.
 `child' starts the daemon as a session-owned child process when no live
 socket answers; `external' only connects to a daemon the user runs (for
 example a `systemd --user' unit).  Either way a live socket is used first.
-Other values are passed through to `romacs-service' as its `:supervise'."
+Other values are passed through to `romacs-service' as its `:supervise'.
+A change applies the next time the connection opens after a close; a live
+connection is never torn down for it."
   :type '(choice (const :tag "Session-owned child process" child)
                  (const :tag "User-managed daemon" external)
                  (symbol :tag "Other romacs-service mode"))
-  :initialize #'custom-initialize-default
-  :set #'romacs-jabber-rpc--set-and-reregister
   :group 'romacs-jabber)
 
 (defcustom romacs-jabber-request-timeout nil
   "Seconds before an unanswered daemon request fails, or nil for no limit.
 Queued requests count from when they were queued.  The default is nil
-because some calls, such as `history.import', reply only when done."
+because some calls, such as `history.import', reply only when done.
+Each request reads it when sent, so a change never disturbs the connection."
   :type '(choice (const :tag "No limit" nil) number)
-  :initialize #'custom-initialize-default
-  :set #'romacs-jabber-rpc--set-and-reregister
   :group 'romacs-jabber)
 
 ;;; Paths & JSON helpers
@@ -282,13 +285,37 @@ WAS-READY is non-nil when an earlier connection reached `ready'."
    ((and (eq old 'ready) (memq new '(reconnecting failed)))
     'romacs-jabber-disconnect-functions)))
 
-(defun romacs-jabber-rpc--on-state (_svc old new)
-  "Run romacs-jabber lifecycle hooks for a service move from OLD to NEW."
-  (let ((hook (romacs-jabber-rpc--lifecycle-hook old new romacs-jabber-rpc--was-connected)))
-    (when (eq new 'ready)
-      (setq romacs-jabber-rpc--was-connected t))
-    (when hook
-      (run-hooks hook))))
+(defun romacs-jabber-rpc--cold-start-exhausted-p (new attempt was-ready cap)
+  "Return non-nil when a first connect entering phase NEW has failed CAP times.
+ATTEMPT counts failures so far; WAS-READY is non-nil after any success."
+  (and (eq new 'reconnecting) (not was-ready) (>= attempt cap)))
+
+(defun romacs-jabber-rpc--cold-start-error (status)
+  "Return the error plist for a daemon that never became ready, from STATUS."
+  (list :kind 'unavailable
+        :message (format "romacs-jabber daemon did not start (%s); %s"
+                         (romacs-jabber-rpc-error-message (plist-get status :last-error))
+                         romacs-jabber-rpc--install-hint)))
+
+(defun romacs-jabber-rpc--abort-cold-start (svc)
+  "Stop SVC and its child after a failed cold start, failing queued requests."
+  (let ((romacs-jabber-rpc--abort-error
+         (romacs-jabber-rpc--cold-start-error (romacs-service-status svc))))
+    (message "%s" (plist-get romacs-jabber-rpc--abort-error :message))
+    (romacs-service-close svc t)))
+
+(defun romacs-jabber-rpc--on-state (svc old new)
+  "Track readiness and run romacs-jabber hooks for SVC moving from OLD to NEW.
+A first connect that keeps failing is stopped instead of retried forever."
+  (let ((was-ready romacs-jabber-rpc--was-connected))
+    (setq romacs-jabber-rpc--was-connected
+          (pcase new ('ready t) ('stopped nil) (_ was-ready)))
+    (if (romacs-jabber-rpc--cold-start-exhausted-p
+         new (plist-get (romacs-service-status svc) :attempt) was-ready
+         romacs-jabber-rpc--cold-start-attempts)
+        (romacs-jabber-rpc--abort-cold-start svc)
+      (when-let* ((hook (romacs-jabber-rpc--lifecycle-hook old new was-ready)))
+        (run-hooks hook)))))
 
 (defun romacs-jabber-rpc--on-event (_svc method params)
   "Run `romacs-jabber-event-functions' for daemon push METHOD with PARAMS."
@@ -325,16 +352,27 @@ requests never race ahead of the daemon's account supervisors."
    :supervise romacs-jabber-service-supervise
    :backoff-min 0.25
    :backoff-max 10.0
-   :request-timeout romacs-jabber-request-timeout
+   :request-timeout nil
    :on-hello #'romacs-jabber-rpc--on-hello
    :on-event #'romacs-jabber-rpc--on-event
    :on-state #'romacs-jabber-rpc--on-state
-   :install-hint "run `make build' in romacs-jabber or set `romacs-jabber-program'"))
+   :install-hint romacs-jabber-rpc--install-hint))
+
+(defun romacs-jabber-rpc--stale-p (status)
+  "Return non-nil when service STATUS is idle under another supervise mode."
+  (and (memq (plist-get status :phase) '(stopped failed))
+       (not (eq (plist-get status :supervise) romacs-jabber-service-supervise))))
 
 (defun romacs-jabber-rpc--service ()
-  "Return the registered romacs-jabber service, registering it on first use."
-  (or (romacs-service-get romacs-jabber-rpc--service-name)
-      (romacs-jabber-rpc--register)))
+  "Return the romacs-jabber service, registering it on first use.
+An idle service registered under an older `romacs-jabber-service-supervise'
+is stopped with its child and registered anew."
+  (let ((svc (romacs-service-get romacs-jabber-rpc--service-name)))
+    (cond ((null svc) (romacs-jabber-rpc--register))
+          ((romacs-jabber-rpc--stale-p (romacs-service-status svc))
+           (romacs-service-close svc t)
+           (romacs-jabber-rpc--register))
+          (t svc))))
 
 ;;; Connection lifecycle & requests
 
@@ -360,33 +398,56 @@ Signal a `user-error' when the daemon cannot be found or started."
 (defun romacs-jabber-rpc-close ()
   "Explicitly close the daemon socket without scheduling auto-reconnect.
 Pending and queued requests fail; a session-owned daemon keeps running."
-  (setq romacs-jabber-rpc--was-connected nil)
   (when-let* ((svc (romacs-service-get romacs-jabber-rpc--service-name)))
     (romacs-service-close svc)))
 
-(defun romacs-jabber-rpc--on-ok (callback)
-  "Adapt 2-argument CALLBACK to a `romacs-service' success handler."
+(defun romacs-jabber-rpc--caller-error (err)
+  "Return service ERR as callers see it.
+Decodes daemon errors and names the cause of a cold-start abort."
+  (cond ((hash-table-p err) (romacs-jabber-rpc--from-wire err))
+        ((and romacs-jabber-rpc--abort-error
+              (romacs-jabber-rpc--plist-error-p err)
+              (eq (plist-get err :kind) 'closed))
+         romacs-jabber-rpc--abort-error)
+        (t err)))
+
+(defun romacs-jabber-rpc--settle (sync callback result err)
+  "Call CALLBACK with RESULT and ERR, from a timer while SYNC's car is non-nil.
+Callers thus never see their callback run before the request call returns."
+  (if (car sync)
+      (run-at-time 0 nil callback result err)
+    (funcall callback result err)))
+
+(defun romacs-jabber-rpc--on-ok (callback sync)
+  "Adapt 2-argument CALLBACK to a `romacs-service' success handler.
+SYNC is the request's in-call flag for `romacs-jabber-rpc--settle'."
   (when callback
     (lambda (result)
-      (funcall callback (romacs-jabber-rpc--from-wire result) nil))))
+      (romacs-jabber-rpc--settle sync callback (romacs-jabber-rpc--from-wire result) nil))))
 
-(defun romacs-jabber-rpc--on-err (callback)
-  "Adapt 2-argument CALLBACK to a `romacs-service' error handler."
+(defun romacs-jabber-rpc--on-err (callback sync)
+  "Adapt 2-argument CALLBACK to a `romacs-service' error handler.
+SYNC is the request's in-call flag for `romacs-jabber-rpc--settle'."
   (when callback
     (lambda (err)
-      (funcall callback nil (if (hash-table-p err) (romacs-jabber-rpc--from-wire err) err)))))
+      (romacs-jabber-rpc--settle sync callback nil (romacs-jabber-rpc--caller-error err)))))
 
 (defun romacs-jabber-rpc-request (method &optional params callback)
   "Send async JSON-RPC request METHOD with PARAMS; call CALLBACK with (RESULT ERR).
 Requests made before the daemon is ready are queued and connect it.
 ERR is a JSON-RPC error hash table or a `romacs-service' error plist;
 read it with `romacs-jabber-rpc-error-message' and
-`romacs-jabber-rpc-error-kind'.  Return the request id once sent, or nil."
-  (romacs-service-request (romacs-jabber-rpc--service)
-                          method
-                          (romacs-jabber-rpc--wire-params params)
-                          (romacs-jabber-rpc--on-ok callback)
-                          (romacs-jabber-rpc--on-err callback)))
+`romacs-jabber-rpc-error-kind'.  CALLBACK never runs before this returns.
+Return the request id once sent, or nil."
+  (let ((sync (list t)))
+    (unwind-protect
+        (romacs-service-request (romacs-jabber-rpc--service)
+                                method
+                                (romacs-jabber-rpc--wire-params params)
+                                (romacs-jabber-rpc--on-ok callback sync)
+                                (romacs-jabber-rpc--on-err callback sync)
+                                romacs-jabber-request-timeout)
+      (setcar sync nil))))
 
 (provide 'romacs-jabber-rpc)
 ;;; romacs-jabber-rpc.el ends here
