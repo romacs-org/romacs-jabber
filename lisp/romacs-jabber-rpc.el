@@ -17,6 +17,10 @@
 (require 'subr-x)
 (require 'auth-source)
 (require 'romacs-service)
+;; `keeper' supervision; a Romacs without it supervises as `child'.
+(require 'romacs-service-keeper nil t)
+
+(declare-function romacs-keeper-program "romacs-keeper" ())
 
 (defvar romacs-jabber-program nil
   "Path to the `romacs-jabber-daemon' executable, or nil to auto-detect.")
@@ -73,8 +77,21 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
 
 (defun romacs-jabber-rpc--valid-supervise (mode)
   "Return supervise MODE as `romacs-service' accepts it, or signal an error."
-  (romacs-service-spec-supervise
-   (romacs-service-core-make-spec romacs-jabber-rpc--service-name (list :supervise mode))))
+  (if (fboundp 'romacs-service-core-check-supervise)
+      (romacs-service-core-check-supervise mode romacs-jabber-rpc--service-name)
+    ;; A Romacs before `romacs-service-core-check-supervise'.
+    (romacs-service-spec-supervise
+     (romacs-service-core-make-spec romacs-jabber-rpc--service-name (list :supervise mode)))))
+
+(defun romacs-jabber-rpc--default-supervise ()
+  "`keeper' when this session may run a keeper, else `child'.
+A keeper needs `romacs-service-keeper' loaded, `romacs-keeper-enabled'
+and the keeper executable."
+  (if (and (featurep 'romacs-service-keeper)
+           (bound-and-true-p romacs-keeper-enabled)
+           (file-executable-p (romacs-keeper-program)))
+      'keeper
+    'child))
 
 (defun romacs-jabber-rpc--set-supervise (symbol value)
   "Set SYMBOL to VALUE once valid and apply it to the daemon service when idle."
@@ -82,15 +99,19 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
   (when-let* ((svc (romacs-service-get romacs-jabber-rpc--service-name)))
     (romacs-jabber-rpc--sync-supervise svc)))
 
-(defcustom romacs-jabber-service-supervise 'child
+(defcustom romacs-jabber-service-supervise (romacs-jabber-rpc--default-supervise)
   "How Romacs runs the `romacs-jabber' daemon.
-`child' starts the daemon as a session-owned child process when no live
-socket answers; `external' only connects to a daemon the user runs (for
-example a `systemd --user' unit).  Either way a live socket is used first.
-Other values are passed through to `romacs-service' as its `:supervise'.
-A change applies at once to a stopped or failed service, and to a live one
-when it next stops; a live connection is never torn down for it."
-  :type '(choice (const :tag "Session-owned child process" child)
+`keeper' starts it under the session's keeper, so it outlives the
+editor's restart and a restarted editor adopts it; `child' starts it as a
+session-owned child process; either starts it only when no live socket
+answers.  `external' only connects to a daemon the user runs (for example
+a `systemd --user' unit).  Other values are passed through to
+`romacs-service' as its `:supervise'.  The default is `keeper' when the
+session may run a keeper (`romacs-jabber-rpc--default-supervise'), else
+`child'.  A change applies at once to a stopped or failed service, and to
+a live one when it next stops; a live connection is never torn down for it."
+  :type '(choice (const :tag "Keeper-held daemon, outlives restarts" keeper)
+                 (const :tag "Session-owned child process" child)
                  (const :tag "User-managed daemon" external)
                  (symbol :tag "Other romacs-service mode"))
   :initialize #'custom-initialize-default
@@ -375,23 +396,27 @@ requests never race ahead of the daemon's account supervisors."
    :install-hint romacs-jabber-rpc--install-hint))
 
 (defun romacs-jabber-rpc--sync-supervise (svc)
-  "Point SVC at `romacs-jabber-service-supervise' while it is stopped or failed.
-Updates the registered spec in place, so `romacs-service-connect' and
-`romacs-service-restart' (as `M-x romacs-services' calls them) use the new
-mode, while a live connection keeps its mode and child until it stops.
-Leaving `child' stops the daemon SVC started, so the next connect cannot
-reach it under the new mode."
+  "Point SVC at `romacs-jabber-service-supervise' once it is stopped or failed.
+`romacs-service-set-supervise' applies it then, so `romacs-service-connect'
+and `romacs-service-restart' (as `M-x romacs-services' calls them) use it,
+and stops the daemon SVC ran under its old mode; a live connection keeps
+its mode until it stops, when `romacs-jabber-rpc--on-state' calls this."
+  (if (fboundp 'romacs-service-set-supervise)
+      (romacs-service-set-supervise svc romacs-jabber-service-supervise)
+    (romacs-jabber-rpc--sync-supervise-in-place svc)))
+
+(defun romacs-jabber-rpc--sync-supervise-in-place (svc)
+  "Set SVC's mode in its spec for a Romacs before `romacs-service-set-supervise'.
+Only while SVC is stopped or failed; leaving `child' stops its child."
   (let* ((spec (romacs-service-spec svc))
          (old (romacs-service-spec-supervise spec)))
     (when (and (memq (plist-get (romacs-service-status svc) :phase) '(stopped failed))
                (not (eq old romacs-jabber-service-supervise)))
       (setf (romacs-service-spec-supervise spec)
             (romacs-jabber-rpc--valid-supervise romacs-jabber-service-supervise))
-      (when (eq old 'child)
-        (when-let* ((child (romacs-service-child-process svc)))
-          (setf (romacs-service-child-process svc) nil)
-          (when (process-live-p child)
-            (delete-process child)))))))
+      (when-let* ((child (and (eq old 'child) (romacs-service-child-process svc))))
+        (setf (romacs-service-child-process svc) nil)
+        (when (process-live-p child) (delete-process child))))))
 
 (defun romacs-jabber-rpc--service ()
   "Return the romacs-jabber service, registering it on first use."
