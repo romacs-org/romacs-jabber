@@ -2,6 +2,8 @@
 
 ROMACS ?= $(shell command -v romacs 2>/dev/null || echo "$(HOME)/.local/state/romacs/current/bin/romacs")
 ELIXIR_ENV ?=
+# Extra Lisp directories, e.g. a Romacs checkout's lisp/session for `romacs-service'.
+ELISP_LOAD_PATH ?=
 
 build:
 	cd daemon && MIX_ENV=prod mix deps.get && MIX_ENV=prod mix release --overwrite
@@ -15,7 +17,7 @@ test-elixir:
 	rc=$$?; rm -f "$$tmpdb"*; exit $$rc
 
 test-elisp:
-	$(ROMACS) --batch -L lisp -L test -l ert -l test/romacs-jabber-tests.el -f ert-run-tests-batch-and-exit
+	$(ROMACS) --batch $(addprefix -L ,$(ELISP_LOAD_PATH)) -L lisp -L test -l ert -l test/romacs-jabber-tests.el -f ert-run-tests-batch-and-exit
 
 clean:
 	rm -rf daemon/_build lisp/*.elc test/*.elc
