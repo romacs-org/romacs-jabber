@@ -26,6 +26,12 @@
 (declare-function romacs-jabber-join-muc "romacs-jabber" (room &optional nick account))
 (declare-function romacs-jabber-chat-with "romacs-jabber" (jid &optional account))
 (declare-function romacs-jabber-console "romacs-jabber-console" ())
+(declare-function romacs-jabber-get-info "romacs-jabber-info" (jid &optional account))
+(declare-function romacs-jabber-disco-items "romacs-jabber-info" (jid &optional node account))
+(declare-function romacs-jabber-vcard-edit "romacs-jabber-info" (&optional account))
+(declare-function romacs-jabber-directory-search "romacs-jabber-info" (&optional service account))
+(declare-function romacs-jabber-bookmarks "romacs-jabber-bookmarks" (&optional account))
+(declare-function romacs-jabber-compose "romacs-jabber-chat" (recipients &optional subject account))
 
 (defconst romacs-jabber-roster-buffer-name "*jabber-roster*"
   "Buffer name for the `romacs-jabber' roster & conversations dashboard.")
@@ -35,6 +41,9 @@
 
 (defvar-local romacs-jabber-roster--filter nil
   "Active substring filter applied to roster rows, or nil.")
+
+(defvar-local romacs-jabber-roster--account-scope nil
+  "Optional account bare JID restricting displayed roster rows, or nil for all.")
 
 (defvar-local romacs-jabber-roster--show-offline t
   "When non-nil, show the Offline contacts group.")
@@ -53,7 +62,12 @@
   "<remap> <next-line>" #'romacs-jabber-roster-next
   "<remap> <previous-line>" #'romacs-jabber-roster-previous
   "c" #'romacs-jabber-chat-with
+  "m" #'romacs-jabber-compose
   "j" #'romacs-jabber-join-muc
+  "i" #'romacs-jabber-roster-info
+  "I" #'romacs-jabber-roster-disco
+  "V" #'romacs-jabber-vcard-edit
+  "U" #'romacs-jabber-directory-search
   "a" #'romacs-jabber-roster-add-contact
   "R" #'romacs-jabber-roster-rename-contact
   "d" #'romacs-jabber-roster-remove-contact
@@ -62,6 +76,9 @@
   "b" #'romacs-jabber-roster-bookmarks
   "P" #'romacs-jabber-set-presence
   "s" #'romacs-jabber-roster-search
+  "S" #'romacs-jabber-roster-toggle-account-scope
+  "w" #'romacs-jabber-roster-chat-online
+  "W" #'romacs-jabber-roster-switch-muc
   "/" #'romacs-jabber-roster-filter
   "L" #'romacs-jabber-roster-clear-filter
   "o" #'romacs-jabber-roster-toggle-offline
@@ -76,15 +93,23 @@
 (keymap-popup-annotate romacs-jabber-roster-mode-map
   romacs-jabber-roster-open "Open chat"
   romacs-jabber-chat-with "New chat"
+  romacs-jabber-compose "Compose message"
   romacs-jabber-join-muc "Join MUC room"
+  romacs-jabber-roster-chat-online "Switch online chat"
+  romacs-jabber-roster-switch-muc "Switch MUC room"
+  romacs-jabber-roster-info "Inspect JID info"
+  romacs-jabber-roster-disco "Service discovery"
+  romacs-jabber-vcard-edit "Edit own vCard"
+  romacs-jabber-directory-search "Directory search"
   romacs-jabber-roster-add-contact "Add contact"
   romacs-jabber-roster-rename-contact "Rename contact"
   romacs-jabber-roster-remove-contact "Remove contact"
   romacs-jabber-roster-handle-subscription "Subscriptions"
   romacs-jabber-roster-block-contact "Block JID"
-  romacs-jabber-roster-bookmarks "Bookmarks"
+  romacs-jabber-roster-bookmarks "Bookmarks manager"
   romacs-jabber-set-presence "Set presence"
   romacs-jabber-roster-search "Search messages"
+  romacs-jabber-roster-toggle-account-scope "Scope account"
   romacs-jabber-roster-filter "Filter roster"
   romacs-jabber-roster-toggle-offline "Toggle offline"
   romacs-jabber-connect "Connect"
@@ -137,17 +162,19 @@
                   (propertize (format " · filter: %s" romacs-jabber-roster--filter)
                               'face 'romacs-jabber-state)
                 "")))
-    (concat "  " acc-str badge flt)))
+    (concat "   " acc-str badge flt)))
 
 (defun romacs-jabber-roster--matches-filter-p (item)
-  "Return non-nil if roster ITEM matches `romacs-jabber-roster--filter'."
-  (if (or (null romacs-jabber-roster--filter) (string-empty-p romacs-jabber-roster--filter))
-      t
-    (let ((needle (downcase romacs-jabber-roster--filter))
-          (jid (downcase (or (gethash "jid" item) "")))
-          (name (downcase (or (gethash "name" item) ""))))
-      (or (string-match-p (regexp-quote needle) jid)
-          (string-match-p (regexp-quote needle) name)))))
+  "Return non-nil if roster ITEM matches active account scope and substring filter."
+  (and (or (null romacs-jabber-roster--account-scope)
+           (equal (gethash "account" item) romacs-jabber-roster--account-scope))
+       (if (or (null romacs-jabber-roster--filter) (string-empty-p romacs-jabber-roster--filter))
+           t
+         (let ((needle (downcase romacs-jabber-roster--filter))
+               (jid (downcase (or (gethash "jid" item) "")))
+               (name (downcase (or (gethash "name" item) ""))))
+           (or (string-match-p (regexp-quote needle) jid)
+               (string-match-p (regexp-quote needle) name))))))
 
 (defun romacs-jabber-roster--make-row (kind item conv-type)
   "Build a `romacs-list-mode' row plist from roster/room hash table ITEM."
@@ -192,6 +219,8 @@
            (out nil))
       (cl-flet ((add-section (id label rows)
                   (when rows
+                    (when out
+                      (push (list :id (list 'spacer id) :kind 'spacer) out))
                     (push (list :id id :kind 'section :label label) out)
                     (dolist (r rows) (push r out)))))
         (when pending
@@ -227,9 +256,10 @@
 (defun romacs-jabber-roster--format-row (row width)
   "Render one roster ROW at WIDTH columns with strict column alignment."
   (pcase (plist-get row :kind)
+    ('spacer "")
     ('section
      (let ((rule (propertize " " 'face '(:strike-through t :inherit romacs-jabber-date-rule)
-                             'display '(space :align-to (- right 2)))))
+                             'display '(space :align-to right))))
        (concat "  "
                (propertize (plist-get row :label) 'face 'romacs-jabber-section)
                "  "
@@ -246,7 +276,11 @@
                      (romacs-jabber-look-presence-dot (plist-get row :show))))
             (unread (plist-get row :unread))
             (mentions (plist-get row :mentions))
-            (name-face (if (> unread 0) 'bold 'default))
+            (name-face (cond
+                        ((> unread 0) 'bold)
+                        ((and (not is-room) (equal (plist-get row :show) "offline"))
+                         'romacs-jabber-muted)
+                        (t 'default)))
             (name (propertize (plist-get row :name) 'face name-face))
             (mention-cell (romacs-jabber-roster--format-mention-cell mentions))
             (unread-cell (romacs-jabber-roster--format-unread-cell unread))
@@ -270,8 +304,8 @@
    'face 'romacs-jabber-muted))
 
 (defun romacs-jabber-roster--selectable-p (row)
-  "Non-nil when roster ROW is an actionable item (not a section heading)."
-  (and row (not (eq (plist-get row :kind) 'section))))
+  "Non-nil when roster ROW is an actionable item (not a section heading or spacer)."
+  (and row (not (memq (plist-get row :kind) '(section spacer)))))
 
 (defun romacs-jabber-roster--step (dir)
   "Move one selectable roster row in DIR (+1 down, -1 up), skipping headings.
@@ -378,11 +412,11 @@ including section headings, so `romacs-list-next'/`previous' stop on them."
       ('section (user-error "Move to a contact or room row"))
       ('subscription (romacs-jabber-roster-handle-subscription))
       (_
-       (romacs-jabber-chat-open
-        (plist-get row :account)
-        (plist-get row :jid)
-        (plist-get row :conv-type)
-        (plist-get row :name))))))
+       (let* ((jid (plist-get row :jid))
+              (type (plist-get row :conv-type))
+              (is-pm (and (equal type "chat") (stringp jid) (string-match-p "/" jid))))
+         (romacs-jabber-chat-open
+          (plist-get row :account) jid type (plist-get row :name) nil nil is-pm))))))
 
 (defun romacs-jabber-roster--rpc-callback (action &optional refresh-p)
   "Return an RPC callback reporting errors for ACTION, refreshing if REFRESH-P."
@@ -466,15 +500,66 @@ including section headings, so `romacs-list-next'/`previous' stop on them."
          (message "%s" (if err (romacs-jabber-rpc-error-message err) "Blocked")))))))
 
 (defun romacs-jabber-roster-bookmarks ()
-  "Choose a bookmarked MUC room to join and open."
+  "Open the interactive XEP-0402 bookmarks manager."
   (interactive nil romacs-jabber-roster-mode)
-  (let* ((bms (and (hash-table-p romacs-jabber-roster--data)
-                   (gethash "bookmarks" romacs-jabber-roster--data)))
-         (choices (mapcar (lambda (b) (cons (or (gethash "name" b) (gethash "jid" b)) b)) bms)))
-    (unless choices (user-error "No bookmarks loaded"))
-    (let* ((pick (completing-read "Bookmark: " choices nil t))
-           (bm (cdr (assoc pick choices))))
-      (romacs-jabber-join-muc (gethash "jid" bm) (gethash "nick" bm) (gethash "account" bm)))))
+  (romacs-jabber-bookmarks (or romacs-jabber-roster--account-scope
+                               (romacs-jabber-roster--default-account))))
+
+(defun romacs-jabber-roster-info ()
+  "Inspect aggregate entity info for the contact or room at point."
+  (interactive nil romacs-jabber-roster-mode)
+  (let ((row (romacs-jabber-roster--current-row)))
+    (when (eq (plist-get row :kind) 'section)
+      (user-error "Move to a contact or room row"))
+    (romacs-jabber-get-info (plist-get row :jid) (plist-get row :account))))
+
+(defun romacs-jabber-roster-disco ()
+  "Browse XEP-0030 service discovery items for the row's JID or server domain."
+  (interactive nil romacs-jabber-roster-mode)
+  (let* ((acc (or romacs-jabber-roster--account-scope (romacs-jabber-roster--default-account)))
+         (default-target (cadr (split-string acc "@")))
+         (jid (read-string "Disco items JID: " default-target)))
+    (romacs-jabber-disco-items jid nil acc)))
+
+(defun romacs-jabber-roster-toggle-account-scope ()
+  "Scope the roster view to one account, or cycle back to all accounts."
+  (interactive nil romacs-jabber-roster-mode)
+  (let* ((accs (mapcar (lambda (a) (gethash "account" a))
+                       (and (hash-table-p romacs-jabber-roster--data)
+                            (gethash "accounts" romacs-jabber-roster--data))))
+         (pick (completing-read "Scope account: " (cons "All accounts" accs) nil t)))
+    (setq romacs-jabber-roster--account-scope (if (equal pick "All accounts") nil pick))
+    (romacs-jabber-roster--redraw t)
+    (force-mode-line-update)))
+
+(defun romacs-jabber-roster-chat-online ()
+  "Quickly pick and open a chat with any online contact."
+  (interactive)
+  (let* ((buf (get-buffer romacs-jabber-roster-buffer-name))
+         (data (and (buffer-live-p buf) (buffer-local-value 'romacs-jabber-roster--data buf)))
+         (contacts (cl-remove-if (lambda (c) (equal (gethash "show" c) "offline"))
+                                 (and (hash-table-p data) (gethash "contacts" data))))
+         (choices (mapcar (lambda (c)
+                            (cons (format "%s (%s)" (or (gethash "name" c) (gethash "jid" c)) (gethash "jid" c)) c))
+                          contacts)))
+    (unless choices (user-error "No online contacts"))
+    (let* ((pick (completing-read "Chat online contact: " (mapcar #'car choices) nil t))
+           (c (cdr (assoc pick choices))))
+      (romacs-jabber-chat-open (gethash "account" c) (gethash "jid" c) "chat" (gethash "name" c)))))
+
+(defun romacs-jabber-roster-switch-muc ()
+  "Quickly pick and switch to a joined or bookmarked MUC room."
+  (interactive)
+  (let* ((buf (get-buffer romacs-jabber-roster-buffer-name))
+         (data (and (buffer-live-p buf) (buffer-local-value 'romacs-jabber-roster--data buf)))
+         (rooms (and (hash-table-p data) (gethash "rooms" data)))
+         (choices (mapcar (lambda (r)
+                            (cons (format "#%s (%s)" (or (gethash "name" r) (gethash "jid" r)) (gethash "jid" r)) r))
+                          rooms)))
+    (unless choices (user-error "No rooms available"))
+    (let* ((pick (completing-read "Switch MUC room: " (mapcar #'car choices) nil t))
+           (r (cdr (assoc pick choices))))
+      (romacs-jabber-chat-open (gethash "account" r) (gethash "jid" r) "groupchat" (gethash "name" r)))))
 
 (defun romacs-jabber-roster-search (query)
   "Search all Jabber messages using SQLite FTS5."

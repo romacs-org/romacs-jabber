@@ -1,9 +1,9 @@
 defmodule RomacsJabber.XMPP.SCRAM do
   @moduledoc """
-  Pure RFC 5802 / RFC 7677 SASL SCRAM-SHA-256, SCRAM-SHA-1, and PLAIN helpers.
+  Pure RFC 5802 / RFC 7677 SASL SCRAM-SHA-512, SCRAM-SHA-256, SCRAM-SHA-1, and PLAIN helpers.
   """
 
-  @type hash_alg :: :sha256 | :sha
+  @type hash_alg :: :sha512 | :sha256 | :sha
 
   @enforce_keys [:alg, :username, :password, :client_nonce, :client_first_bare]
   defstruct [:alg, :username, :password, :client_nonce, :client_first_bare, :server_signature]
@@ -20,6 +20,7 @@ defmodule RomacsJabber.XMPP.SCRAM do
   @spec choose_mechanism([String.t()]) :: {:ok, String.t()} | {:error, :no_supported_mechanism}
   def choose_mechanism(mechanisms) do
     cond do
+      "SCRAM-SHA-512" in mechanisms -> {:ok, "SCRAM-SHA-512"}
       "SCRAM-SHA-256" in mechanisms -> {:ok, "SCRAM-SHA-256"}
       "SCRAM-SHA-1" in mechanisms -> {:ok, "SCRAM-SHA-1"}
       "PLAIN" in mechanisms -> {:ok, "PLAIN"}
@@ -33,6 +34,7 @@ defmodule RomacsJabber.XMPP.SCRAM do
   end
 
   @spec alg_for(String.t()) :: hash_alg()
+  def alg_for("SCRAM-SHA-512"), do: :sha512
   def alg_for("SCRAM-SHA-256"), do: :sha256
   def alg_for("SCRAM-SHA-1"), do: :sha
 
@@ -81,6 +83,8 @@ defmodule RomacsJabber.XMPP.SCRAM do
     end
   end
 
+  def verify_server_final(%__MODULE__{}, _final_b64), do: {:error, :unexpected_success}
+
   defp compute_client_final(state, server_first, server_nonce, salt, iterations) do
     salted = pbkdf2(state.alg, state.password, salt, iterations)
     client_key = hmac(state.alg, salted, "Client Key")
@@ -122,7 +126,13 @@ defmodule RomacsJabber.XMPP.SCRAM do
   end
 
   defp pbkdf2(alg, password, salt, iterations) do
-    key_len = if alg == :sha256, do: 32, else: 20
+    key_len =
+      case alg do
+        :sha512 -> 64
+        :sha256 -> 32
+        :sha -> 20
+      end
+
     :crypto.pbkdf2_hmac(alg, password, salt, iterations, key_len)
   end
 

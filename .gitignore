@@ -11,6 +11,10 @@ daemon/doc/
 lisp/*.elc
 test/*.elc
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Runtime / test state
 *.db
 *.db-wal

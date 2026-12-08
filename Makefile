@@ -10,7 +10,9 @@ build:
 test: test-elixir test-elisp
 
 test-elixir:
-	cd daemon && ROMACS_JABBER_DB="/tmp/romacs-jabber-test-$$$$.db" mix test; rm -f /tmp/romacs-jabber-test-$$$$.db*
+	@tmpdb="/tmp/romacs-jabber-test-$$$$.db"; \
+	(cd daemon && ROMACS_JABBER_DB="$$tmpdb" mix test); \
+	rc=$$?; rm -f "$$tmpdb"*; exit $$rc
 
 test-elisp:
 	$(ROMACS) --batch -L lisp -L test -l ert -l test/romacs-jabber-tests.el -f ert-run-tests-batch-and-exit

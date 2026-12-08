@@ -4,6 +4,7 @@ defmodule RomacsJabber.Services.LinkPreview do
   """
 
   alias RomacsJabber.Store
+  alias RomacsJabber.Services.SafeHttp
 
   @max_bytes 65_536
 
@@ -19,38 +20,18 @@ defmodule RomacsJabber.Services.LinkPreview do
   end
 
   defp do_fetch(url) do
-    uri = URI.parse(url)
+    case SafeHttp.get(url, max_bytes: @max_bytes, timeout: 6_000) do
+      {:ok, %{status: code, headers: resp_headers, body: body}} when code in 200..299 ->
+        ct = SafeHttp.find_header(resp_headers, "content-type")
+        preview = parse_preview(url, ct, binary_part(body, 0, min(byte_size(body), @max_bytes)))
+        Store.put_preview(preview)
+        {:ok, preview}
 
-    if uri.scheme not in ["http", "https"] or not is_binary(uri.host) do
-      {:error, :invalid_url}
-    else
-      http_opts = [
-        timeout: 6_000,
-        connect_timeout: 4_000,
-        autoredirect: true,
-        ssl: [
-          verify: :verify_peer,
-          cacerts: :public_key.cacerts_get(),
-          depth: 4,
-          customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
-        ]
-      ]
+      {:ok, %{status: code}} ->
+        {:error, "HTTP #{code}"}
 
-      headers = [{~c"user-agent", ~c"romacs-jabber/0.1"}]
-
-      case :httpc.request(:get, {String.to_charlist(url), headers}, http_opts, body_format: :binary) do
-        {:ok, {{_, code, _}, resp_headers, body}} when code in 200..299 ->
-          ct = find_header(resp_headers, "content-type")
-          preview = parse_preview(url, ct, binary_part(body, 0, min(byte_size(body), @max_bytes)))
-          Store.put_preview(preview)
-          {:ok, preview}
-
-        {:ok, {{_, code, _}, _, _}} ->
-          {:error, "HTTP #{code}"}
-
-        {:error, reason} ->
-          {:error, inspect(reason)}
-      end
+      {:error, reason} ->
+        {:error, inspect(reason)}
     end
   end
 
@@ -101,11 +82,5 @@ defmodule RomacsJabber.Services.LinkPreview do
     |> String.replace("&#39;", "'")
     |> String.trim()
     |> String.slice(0, 240)
-  end
-
-  defp find_header(headers, name) do
-    Enum.find_value(headers, fn {k, v} ->
-      if String.downcase(to_string(k)) == name, do: to_string(v)
-    end)
   end
 end

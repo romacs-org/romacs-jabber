@@ -86,6 +86,10 @@
   "Clean bold magenta mention count badge on MUC rows."
   :group 'romacs-jabber-faces)
 
+(defface romacs-jabber-header-title '((t :inherit bold))
+  "Primary room or peer title in chat header lines (immune to inactive-header double dimming)."
+  :group 'romacs-jabber-faces)
+
 (defface romacs-jabber-header-unread
   '((t :inherit romacs-icons-blue :weight bold))
   "Bold unread counter in the roster header and status bar."
@@ -123,6 +127,42 @@
 
 (defface romacs-jabber-author-5 '((t :inherit (bold font-lock-builtin-face)))
   "Sender palette face 5."
+  :group 'romacs-jabber-faces)
+
+(defface romacs-jabber-author-6 '((t :inherit (bold font-lock-keyword-face)))
+  "Sender palette face 6."
+  :group 'romacs-jabber-faces)
+
+(defface romacs-jabber-author-7 '((t :inherit (bold font-lock-function-name-face)))
+  "Sender palette face 7."
+  :group 'romacs-jabber-faces)
+
+(defface romacs-jabber-composer-header '((t :inherit (shadow italic) :weight normal))
+  "Reply preview text inside the lifted floating composer surface."
+  :group 'romacs-jabber-faces)
+
+(defface romacs-jabber-composer-header-hint '((t :inherit shadow :weight normal :slant normal))
+  "Right-aligned key hints inside the floating composer header."
+  :group 'romacs-jabber-faces)
+
+(defface romacs-jabber-composer-header-reply '((t :inherit (bold romacs-icons-blue)))
+  "Reply-mode label inside the lifted floating composer surface."
+  :group 'romacs-jabber-faces)
+
+(defface romacs-jabber-composer-header-edit '((t :inherit (bold font-lock-constant-face)))
+  "Edit-mode banner inside the lifted floating composer surface."
+  :group 'romacs-jabber-faces)
+
+(defface romacs-jabber-thread-tag '((t :inherit (shadow romacs-jabber-pill)))
+  "Quiet pill badge for XEP-0201 thread metadata tags."
+  :group 'romacs-jabber-faces)
+
+(defface romacs-jabber-target-highlight '((t :inherit highlight :extend t))
+  "Subtle cool highlight on the transcript message targeted by reply."
+  :group 'romacs-jabber-faces)
+
+(defface romacs-jabber-target-highlight-edit '((t :inherit highlight :extend t))
+  "Subtle warm highlight on the transcript message targeted by edit."
   :group 'romacs-jabber-faces)
 
 ;;; Message metadata faces
@@ -224,8 +264,8 @@
     (focus . 215) (link . 235) (unread . 258) (mention . 338))
   "Canonical Oklch hues in degrees for every semantic UI role.")
 
-;; Every author hue stays >= 20° from every UI role and >= 70° from self (190°).
-(defconst romacs-jabber-look--author-hues '(47 94 120 278 298 318)
+;; 6 hues around the Oklch wheel, each >= 21° from every UI role and >= 68° from self (190°).
+(defconst romacs-jabber-look--author-hues '(47 94 122 282 314 2)
   "Oklch hues in degrees for 6 sender faces, cleanly separated from all UI roles.")
 
 ;; Syntax faces live at muted chroma (0.105) and distinct hues >= 55° from error red (25°)
@@ -248,15 +288,22 @@
 
 ;;; Theme-adaptive Oklch face derivation (zero raw hex)
 
-(defun romacs-jabber-look--hue-color (degrees &optional min-contrast chroma)
-  "Derive a theme-adaptive Oklch colour at DEGREES readable on `default' bg."
+(defun romacs-jabber-look--face-bg-hex (face fallback)
+  "Return resolved hex background of FACE, or FALLBACK when unspecified."
+  (let ((raw (and (facep face) (face-background face nil t))))
+    (or (and raw (not (eq raw 'unspecified)) (fboundp 'romacs-color-hex)
+             (romacs-color-hex raw))
+        fallback)))
+
+(defun romacs-jabber-look--hue-color (degrees &optional min-contrast chroma bg-hex)
+  "Derive a theme-adaptive Oklch colour at DEGREES readable on BG-HEX (or `default')."
   (when (and (fboundp 'romacs-color-hex)
              (fboundp 'romacs-color-oklab)
              (fboundp 'romacs-color-from-oklab)
              (fboundp 'romacs-color--oklch)
              (fboundp 'romacs-color-contrast))
     (let ((fg (romacs-color-hex (face-foreground 'default nil t)))
-          (bg (romacs-color-hex (face-background 'default nil t)))
+          (bg (or bg-hex (romacs-color-hex (face-background 'default nil t))))
           (target (or min-contrast 5.2))
           (c (or chroma 0.13)))
       (when (and fg bg)
@@ -264,13 +311,59 @@
                (bl (car (romacs-color-oklab bg)))
                (step (if (> fl bl) 0.01 -0.01))
                (hue (* degrees (/ float-pi 180.0)))
-               (lightness (+ bl (* 0.4 (- fl bl))))
+               (lightness (+ bl (* 0.35 (- fl bl))))
                (colour nil))
           (while (progn
                    (setq colour (romacs-color-from-oklab (romacs-color--oklch lightness c hue)))
-                   (and (< (romacs-color-contrast colour bg) target) (< 0 lightness 1)))
+                   (and (< (romacs-color-contrast colour bg) target) (< 0.02 lightness 0.98)))
             (setq lightness (+ lightness step)))
           colour)))))
+
+(defun romacs-jabber-look--hue-on-surfaces (degrees target chroma surfaces)
+  "Derive Oklch colour at DEGREES meeting TARGET contrast against every bg in SURFACES."
+  (when (and (fboundp 'romacs-color-hex)
+             (fboundp 'romacs-color-oklab)
+             (fboundp 'romacs-color-from-oklab)
+             (fboundp 'romacs-color--oklch)
+             (fboundp 'romacs-color-contrast))
+    (let* ((fg (romacs-color-hex (face-foreground 'default nil t)))
+           (bgs (delq nil surfaces))
+           (base (car bgs)))
+      (when (and fg base)
+        (let* ((fl (car (romacs-color-oklab fg)))
+               (bl (car (romacs-color-oklab base)))
+               (step (if (> fl bl) 0.01 -0.01))
+               (hue (* degrees (/ float-pi 180.0)))
+               (lightness (+ bl (* 0.35 (- fl bl))))
+               (colour nil))
+          (while (progn
+                   (setq colour (romacs-color-from-oklab (romacs-color--oklch lightness chroma hue)))
+                   (and (cl-some (lambda (b) (< (romacs-color-contrast colour b) target)) bgs)
+                        (< 0.02 lightness 0.98)))
+            (setq lightness (+ lightness step)))
+          colour)))))
+
+(defun romacs-jabber-look--slab-bg (fg bg)
+  "Derive a visible lifted code slab background on dark themes and tinted on light."
+  (when (and fg bg (fboundp 'romacs-color-oklab) (fboundp 'romacs-color-from-oklab))
+    (let* ((fl (car (romacs-color-oklab fg)))
+           (blab (romacs-color-oklab bg))
+           (bl (car blab))
+           (dark-p (> fl bl))
+           (next-l (if dark-p
+                       (min 0.48 (max 0.22 (+ bl 0.055)))
+                     (max 0.85 (- bl 0.038)))))
+      (romacs-color-from-oklab (list next-l (cadr blab) (caddr blab))))))
+
+(defun romacs-jabber-look--target-bg (fg bg tint-hex degrees)
+  "Derive a subtle target highlight tinted by TINT-HEX (dark) or DEGREES (light)."
+  (when (and fg bg tint-hex (fboundp 'romacs-color-oklab) (fboundp 'romacs-color-mix))
+    (let* ((bl (car (romacs-color-oklab bg)))
+           (dark-p (> (car (romacs-color-oklab fg)) bl)))
+      (if dark-p
+          (romacs-color-mix bg tint-hex 0.16)
+        (romacs-color-from-oklab
+         (romacs-color--oklch (max 0.89 (- bl 0.04)) 0.03 (* degrees (/ float-pi 180.0))))))))
 
 (defun romacs-jabber-look--tint-bg (fg-hex alpha)
   "Blend FG-HEX into `default' background by ALPHA for distinct pill surfaces."
@@ -278,68 +371,112 @@
     (when-let* ((bg (romacs-color-hex (face-background 'default nil t))))
       (romacs-color-mix bg fg-hex alpha))))
 
+(defun romacs-jabber-look--compute-palette (fg bg)
+  "Compute theme-derived Oklch hex palette plist from FG and BG."
+  (let* ((dark-p (> (car (romacs-color-oklab fg)) (car (romacs-color-oklab bg))))
+         (sel-bg (romacs-jabber-look--face-bg-hex 'romacs-list-selected
+                                                  (romacs-jabber-look--face-bg-hex 'hl-line bg)))
+         (hdr-bg (romacs-jabber-look--face-bg-hex 'header-line bg))
+         (ml-bg (romacs-jabber-look--face-bg-hex 'mode-line bg))
+         (input-bg (romacs-jabber-look--face-bg-hex 'romacs-input-surface
+                                                    (romacs-jabber-look--face-bg-hex 'romacs-layer-glass bg)))
+         (slab-bg (or (romacs-jabber-look--slab-bg fg bg) bg))
+         (focus (romacs-jabber-look--hue-color (alist-get 'focus romacs-jabber-look--role-hues) (if dark-p 5.4 8.5)))
+         (amber (romacs-jabber-look--hue-color (alist-get 'away romacs-jabber-look--role-hues) (if dark-p 5.4 8.5)))
+         (target-bg (or (romacs-jabber-look--target-bg fg bg focus 215) bg))
+         (target-edit-bg (or (romacs-jabber-look--target-bg fg bg amber 68) bg))
+         (pill-bg (or (romacs-jabber-look--tint-bg fg (if dark-p 0.22 0.10)) bg))
+         (reaction-bg (or (romacs-jabber-look--tint-bg fg (if dark-p 0.25 0.10)) bg))
+         (chip-border (romacs-jabber-look--hue-on-surfaces 230 2.3 0.02 (list bg target-bg target-edit-bg pill-bg)))
+         (code-target (if dark-p 5.8 11.4))
+         (role (lambda (k) (alist-get k romacs-jabber-look--role-hues)))
+         (code (lambda (k) (romacs-jabber-look--hue-color (alist-get k romacs-jabber-look--code-hues) code-target 0.105 slab-bg))))
+    (list :dark-p dark-p :fg fg :bg bg :slab-bg slab-bg :target-bg target-bg :target-edit-bg target-edit-bg
+          :pill-bg pill-bg :reaction-bg reaction-bg :chip-border chip-border :focus focus :amber amber
+          :green (romacs-jabber-look--hue-on-surfaces (funcall role 'online) (if dark-p 6.0 11.4) 0.135 (list bg hdr-bg target-bg target-edit-bg))
+          :link (romacs-jabber-look--hue-on-surfaces (funcall role 'link) (if dark-p 5.6 9.5) 0.13 (list bg target-bg target-edit-bg))
+          :blue (romacs-jabber-look--hue-on-surfaces (funcall role 'unread) (if dark-p 5.6 8.5) 0.135 (list bg sel-bg))
+          :blue-bar (romacs-jabber-look--hue-on-surfaces (funcall role 'unread) (if dark-p 5.6 7.5) 0.135 (list hdr-bg ml-bg))
+          :teal (romacs-jabber-look--hue-on-surfaces (funcall role 'self) (if dark-p 6.4 11.4) 0.13 (list bg target-bg target-edit-bg))
+          :magenta (romacs-jabber-look--hue-on-surfaces (funcall role 'mention) (if dark-p 5.6 8.5) 0.135 (list bg sel-bg))
+          :muted (romacs-jabber-look--hue-on-surfaces 230 (if dark-p 5.6 11.0) 0.012 (list bg sel-bg hdr-bg slab-bg target-bg target-edit-bg))
+          :thread-fg (romacs-jabber-look--hue-on-surfaces 230 (if dark-p 6.4 13.0) 0.015 (list pill-bg target-bg target-edit-bg))
+          :code-lang-fg (romacs-jabber-look--hue-color 230 (if dark-p 5.5 10.2) 0.014 slab-bg)
+          :comp-hdr (romacs-jabber-look--hue-on-surfaces 230 6.5 0.015 (list input-bg bg))
+          :comp-reply (romacs-jabber-look--hue-color (funcall role 'focus) 5.6 0.13 input-bg)
+          :comp-edit (romacs-jabber-look--hue-color (funcall role 'away) 5.6 0.13 input-bg)
+          :code-kw (funcall code 'keyword) :code-fn (funcall code 'fn) :code-str (funcall code 'string)
+          :code-const (funcall code 'const) :code-type (funcall code 'type)
+          :quote-fg (romacs-jabber-look--hue-on-surfaces 145 (if dark-p 6.0 11.4) 0.08 (list bg target-bg target-edit-bg))
+          :quote-deep-fg (romacs-jabber-look--hue-on-surfaces 215 (if dark-p 5.6 11.0) 0.05 (list bg target-bg target-edit-bg)))))
+
+(defun romacs-jabber-look--face-specs (p)
+  "Build face spec alist from computed Oklch palette P."
+  (pcase-let (((map :fg :slab-bg :target-bg :target-edit-bg :pill-bg :reaction-bg :chip-border :focus
+                    :green :amber :link :blue :blue-bar :teal :magenta :muted :thread-fg :code-lang-fg
+                    :comp-hdr :comp-reply :comp-edit :code-kw :code-fn :code-str :code-const :code-type
+                    :quote-fg :quote-deep-fg)
+               p))
+    `((romacs-jabber-header-title :foreground ,fg :weight bold)
+      (romacs-jabber-muted :foreground ,muted)
+      (romacs-jabber-timestamp :foreground ,muted)
+      (romacs-jabber-date-sep :foreground ,muted :weight bold)
+      (romacs-jabber-reply-quote :foreground ,muted :slant italic)
+      (romacs-jabber-retracted :foreground ,muted :slant italic)
+      (romacs-jabber-presence-offline :foreground ,muted)
+      (romacs-jabber-receipt-delivered :foreground ,muted)
+      (romacs-jabber-composer-header :foreground ,comp-hdr :weight normal :slant italic)
+      (romacs-jabber-composer-header-hint :foreground ,comp-hdr :weight normal :slant normal)
+      (romacs-jabber-composer-header-reply :foreground ,comp-reply :weight bold)
+      (romacs-jabber-composer-header-edit :foreground ,comp-edit :weight bold)
+      (romacs-jabber-thread-tag :foreground ,thread-fg :background ,pill-bg :box (:line-width (-1 . -1) :color ,chip-border))
+      (romacs-jabber-target-highlight :background ,target-bg :extend t)
+      (romacs-jabber-target-highlight-edit :background ,target-edit-bg :extend t)
+      (romacs-jabber-style-block :background ,slab-bg :extend t)
+      (romacs-jabber-style-code-lang :foreground ,code-lang-fg :background ,slab-bg :slant italic :extend t)
+      (romacs-jabber-style-quote :foreground ,quote-fg)
+      (romacs-jabber-style-quote-deep :foreground ,quote-deep-fg :slant italic)
+      (romacs-jabber-presence-online :foreground ,green)
+      (romacs-jabber-receipt-read :foreground ,green)
+      (romacs-jabber-presence-away :foreground ,amber)
+      (romacs-jabber-state :foreground ,focus :weight bold)
+      (romacs-jabber-typing :foreground ,focus :slant italic)
+      (romacs-jabber-mention-badge :foreground ,magenta :weight bold)
+      (romacs-jabber-unread-badge :foreground ,blue :weight bold)
+      (romacs-jabber-reaction :foreground ,fg :background ,reaction-bg)
+      (romacs-jabber-header-unread :foreground ,blue-bar :weight bold)
+      (romacs-jabber-self-author :foreground ,teal :weight bold)
+      (romacs-jabber-attachment :foreground ,link :underline t)
+      (romacs-jabber-style-code :foreground ,fg :background ,pill-bg :box (:line-width (-1 . -1) :color ,chip-border))
+      (romacs-jabber-code-keyword :foreground ,code-kw :weight bold)
+      (romacs-jabber-code-fn :foreground ,code-fn)
+      (romacs-jabber-code-string :foreground ,code-str)
+      (romacs-jabber-code-const :foreground ,code-const)
+      (romacs-jabber-code-type :foreground ,code-type))))
+
 (defun romacs-jabber-look-derive-faces (&rest _args)
   "Derive contrast-floored, collision-free Jabber faces from the active theme."
-  (when-let* ((green (romacs-jabber-look--hue-color (alist-get 'online romacs-jabber-look--role-hues) 5.0))
-              (amber (romacs-jabber-look--hue-color (alist-get 'away romacs-jabber-look--role-hues) 5.0))
-              (focus (romacs-jabber-look--hue-color (alist-get 'focus romacs-jabber-look--role-hues) 5.0))
-              (link (romacs-jabber-look--hue-color (alist-get 'link romacs-jabber-look--role-hues) 5.0))
-              (blue (romacs-jabber-look--hue-color (alist-get 'unread romacs-jabber-look--role-hues) 5.0))
-              (teal (romacs-jabber-look--hue-color (alist-get 'self romacs-jabber-look--role-hues) 5.2))
-              (magenta (romacs-jabber-look--hue-color (alist-get 'mention romacs-jabber-look--role-hues) 5.0))
-              (code-kw (romacs-jabber-look--hue-color (alist-get 'keyword romacs-jabber-look--code-hues) 5.2 0.105))
-              (code-fn (romacs-jabber-look--hue-color (alist-get 'fn romacs-jabber-look--code-hues) 5.2 0.105))
-              (code-str (romacs-jabber-look--hue-color (alist-get 'string romacs-jabber-look--code-hues) 5.0 0.105))
-              (code-const (romacs-jabber-look--hue-color (alist-get 'const romacs-jabber-look--code-hues) 5.0 0.105))
-              (code-type (romacs-jabber-look--hue-color (alist-get 'type romacs-jabber-look--code-hues) 5.0 0.105))
-              (quote-fg (romacs-jabber-look--hue-color 145 4.5 0.065))
-              (quote-deep-fg (romacs-jabber-look--hue-color 215 3.8 0.035))
-              (fg (and (fboundp 'romacs-color-hex) (romacs-color-hex (face-foreground 'default nil t))))
-              (bg (and (fboundp 'romacs-color-hex) (romacs-color-hex (face-background 'default nil t)))))
-    (let* ((neutral-pill-bg (romacs-jabber-look--tint-bg fg 0.12))
-           (receipt-fg (and (fboundp 'romacs-color-mix) (romacs-color-mix fg bg 0.35))))
-      (face-spec-set 'romacs-jabber-style-quote `((t :foreground ,quote-fg)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-style-quote-deep `((t :foreground ,quote-deep-fg :slant italic)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-presence-online `((t :foreground ,green)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-receipt-read `((t :foreground ,green)) 'face-defface-spec)
-      (when receipt-fg
-        (face-spec-set 'romacs-jabber-receipt-delivered `((t :foreground ,receipt-fg)) 'face-defface-spec))
-      (face-spec-set 'romacs-jabber-presence-away `((t :foreground ,amber)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-state `((t :foreground ,focus :weight bold)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-typing `((t :foreground ,focus :slant italic)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-mention-badge
-                     `((t :foreground ,magenta :weight bold))
-                     'face-defface-spec)
-      (face-spec-set 'romacs-jabber-unread-badge
-                     `((t :foreground ,blue :weight bold))
-                     'face-defface-spec)
-      (face-spec-set 'romacs-jabber-reaction
-                     `((t :foreground ,fg :background ,neutral-pill-bg))
-                     'face-defface-spec)
-      (face-spec-set 'romacs-jabber-header-unread `((t :foreground ,blue :weight bold)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-self-author `((t :foreground ,teal :weight bold)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-attachment `((t :foreground ,link :underline t)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-style-code
-                     `((t :foreground ,fg :background ,neutral-pill-bg))
-                     'face-defface-spec)
-      (face-spec-set 'romacs-jabber-code-keyword `((t :foreground ,code-kw :weight bold)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-code-fn `((t :foreground ,code-fn)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-code-string `((t :foreground ,code-str)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-code-const `((t :foreground ,code-const)) 'face-defface-spec)
-      (face-spec-set 'romacs-jabber-code-type `((t :foreground ,code-type)) 'face-defface-spec)
+  (when-let* ((fg (and (fboundp 'romacs-color-hex) (romacs-color-hex (face-foreground 'default nil t))))
+              (bg (and (fboundp 'romacs-color-hex) (romacs-color-hex (face-background 'default nil t))))
+              (p (romacs-jabber-look--compute-palette fg bg)))
+    (dolist (spec (romacs-jabber-look--face-specs p))
+      (face-spec-set (car spec) `((t ,@(cdr spec))) 'face-defface-spec))
+    (let ((bgs (list bg (plist-get p :target-bg) (plist-get p :target-edit-bg)))
+          (target (if (plist-get p :dark-p) 6.4 11.4)))
       (cl-loop for face across romacs-jabber-look--author-palette
                for deg in romacs-jabber-look--author-hues
-               do (when-let* ((col (romacs-jabber-look--hue-color deg 5.2)))
+               do (when-let* ((col (romacs-jabber-look--hue-on-surfaces deg target 0.13 bgs)))
                     (face-spec-set face `((t :foreground ,col :weight bold)) 'face-defface-spec))))))
 
 ;;; Pure formatting helpers (strict 1-column glyphs for pixel-exact alignment)
 
 (defun romacs-jabber-look--djb2 (str)
-  "Deterministic 30-bit DJB2 hash for STR with clean small-modulus spread."
-  (let ((h 5381))
+  "Deterministic 30-bit FNV-1a + avalanche hash for STR with clean palette spread."
+  (let ((h 216613626))
     (dotimes (i (length str))
-      (setq h (logand (+ (* h 33) (aref str i)) #x3fffffff)))
-    h))
+      (setq h (logand (* (logxor h (aref str i)) 16777619) #x3fffffff)))
+    (setq h (logxor h (ash h -13)))
+    (logand (* h 2654435761) #x3fffffff)))
 
 (defun romacs-jabber-look-author-face (name &optional self-p)
   "Return a deterministic semantic face for sender NAME (or self when SELF-P)."
@@ -545,27 +682,31 @@ Never interns untrusted language strings as function names."
   "Apply XEP-0393 inline spans with hidden delimiters and nested block-quote faces."
   (let ((out (copy-sequence line))
         (qdepth (romacs-jabber-look--quote-depth line)))
-    (if (> qdepth 0)
-        (propertize out 'face (if (>= qdepth 2)
-                                  'romacs-jabber-style-quote-deep
-                                'romacs-jabber-style-quote))
-      (dolist (spec romacs-jabber-look--span-specs)
-        (let ((rx (car spec))
-              (face (cdr spec))
-              (is-code (eq (cdr spec) 'romacs-jabber-style-code))
-              (pos 0))
-          (while (string-match rx out pos)
-            (let ((beg (match-beginning 2))
-                  (end (match-end 2)))
-              (if (and (not is-code) (romacs-jabber-look--in-code-span-p out beg end))
-                  (setq pos (1+ beg))
+    (dolist (spec romacs-jabber-look--span-specs)
+      (let ((rx (car spec))
+            (face (cdr spec))
+            (is-code (eq (cdr spec) 'romacs-jabber-style-code))
+            (pos 0))
+        (while (string-match rx out pos)
+          (let ((beg (match-beginning 2))
+                (end (match-end 2)))
+            (if (and (not is-code) (romacs-jabber-look--in-code-span-p out beg end))
+                (setq pos (1+ beg))
+              (if is-code
+                  (progn
+                    (add-face-text-property beg end face nil out)
+                    (put-text-property beg end 'romacs-jabber-code-span t out)
+                    (put-text-property beg (1+ beg) 'display '(space :width 0.45) out)
+                    (put-text-property (1- end) end 'display '(space :width 0.45) out))
                 (add-face-text-property (1+ beg) (1- end) face nil out)
-                (when is-code
-                  (put-text-property beg end 'romacs-jabber-code-span t out))
                 (put-text-property beg (1+ beg) 'display "" out)
-                (put-text-property (1- end) end 'display "" out)
-                (setq pos end))))))
-      out)))
+                (put-text-property (1- end) end 'display "" out))
+              (setq pos end))))))
+    (when (> qdepth 0)
+      (add-face-text-property 0 (length out)
+                              (if (>= qdepth 2) 'romacs-jabber-style-quote-deep 'romacs-jabber-style-quote)
+                              t out))
+    out))
 
 (defun romacs-jabber-look-plain-preview (body &optional max-width)
   "Return a single-line plain preview of BODY with XEP-0393 fences/delimiters stripped."

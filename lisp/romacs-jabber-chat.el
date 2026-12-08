@@ -4,10 +4,10 @@
 ;; Author: Thanos Apollo <public@thanosapollo.org>
 
 ;;; Commentary:
-;; Pure read-only XMPP 1-on-1 and MUC chat transcript buffers modelled on
-;; Romacs's native `romacs-agent-log-mode': flush-left text buffer with natural
-;; word-wrap, floating glass composer (`romacs-jabber-composer') activated by
-;; typing or yanking, worker-VM batch styling, and C-c C-o popup menu.
+;; Pure read-only XMPP 1-on-1, MUC, MUC-PM, and XEP-0201 thread transcript
+;; buffers modelled on Romacs's `romacs-agent-log-mode': flush-left text buffer
+;; with natural word-wrap, floating glass composer (`romacs-jabber-composer'),
+;; worker-VM batch styling, inline media/link previews, and `C-c C-o' popups.
 
 ;;; Code:
 
@@ -21,31 +21,31 @@
 (require 'romacs-jabber-look)
 (require 'romacs-jabber-worker)
 (require 'romacs-jabber-composer)
+(require 'romacs-jabber-chat-format)
+(require 'romacs-jabber-muc)
+(require 'romacs-jabber-threads)
+(require 'romacs-jabber-media)
+(require 'romacs-jabber-info)
 
 (declare-function romacs-jabber "romacs-jabber" ())
+(declare-function romacs-jabber--pick-account "romacs-jabber" (&optional account))
 (declare-function romacs-jabber-search "romacs-jabber-search" (query &optional account peer))
 (declare-function romacs-jabber-next-unread "romacs-jabber" ())
 (declare-function romacs-jabber-prev-unread "romacs-jabber" ())
 
-(defvar romacs-jabber-backlog-number 100
-  "Number of messages loaded initially when opening a chat buffer.")
+(defcustom romacs-jabber-backlog-number 100
+  "Number of messages loaded initially when opening a chat buffer."
+  :type 'natnum
+  :group 'romacs-jabber)
 
-(defvar romacs-jabber-bug-reference-alist nil
-  "Alist of (PEER-REGEXP BUG-REGEXP URL-FORMAT) enabling `bug-reference-mode'.")
+(defcustom romacs-jabber-bug-reference-alist nil
+  "Alist of (PEER-REGEXP BUG-REGEXP URL-FORMAT) enabling `bug-reference-mode'."
+  :type '(repeat (list string string string))
+  :group 'romacs-jabber)
 
 (defvar romacs-jabber-chat--buffers (make-hash-table :test #'equal)
-  "Registry mapping (ACCOUNT . PEER) to live chat buffers.")
+  "Registry mapping (ACCOUNT PEER THREAD-ID) or (ACCOUNT . PEER) to live chat buffers.")
 
-(defvar-local romacs-jabber-chat--account nil "Own bare JID for this chat buffer.")
-(defvar-local romacs-jabber-chat--peer nil "Peer bare JID or MUC room JID.")
-(defvar-local romacs-jabber-chat--type "chat" "Conversation type: \"chat\" or \"groupchat\".")
-(defvar-local romacs-jabber-chat--title nil "Display name or peer JID.")
-(defvar-local romacs-jabber-chat--show "offline" "Current peer presence show.")
-(defvar-local romacs-jabber-chat--status nil "Current peer presence status text.")
-(defvar-local romacs-jabber-chat--subject nil "Current MUC room subject.")
-(defvar-local romacs-jabber-chat--participants nil "List of MUC participant hash tables.")
-(defvar-local romacs-jabber-chat--typing nil "Currently typing nick/label, or nil.")
-(defvar-local romacs-jabber-chat--mam-syncing nil "Non-nil while MAM catch-up is active.")
 (defvar-local romacs-jabber-chat--messages nil "Ordered list of rendered message hash tables.")
 (defvar-local romacs-jabber-chat--tail nil "Last cons cell of `romacs-jabber-chat--messages' for O(1) append.")
 (defvar-local romacs-jabber-chat--last-in-id nil "Cached wire ID of the latest incoming message for O(1) mark-read.")
@@ -56,6 +56,14 @@
 (defvar-local romacs-jabber-chat--end-marker nil "Marker right after the last rendered message, before bottom breathing room.")
 (defvar-local romacs-jabber-chat--has-more nil "Non-nil when older messages exist in SQLite.")
 (defvar-local romacs-jabber-chat--generation 0 "Generation counter guarding async callbacks.")
+(defvar-local romacs-jabber-chat--live-updated nil "Hash table mapping message id to load generation when live-updated.")
+(defvar-local romacs-jabber-chat--is-muc-pm nil "Non-nil when this chat buffer targets a MUC occupant PM.")
+(defvar-local romacs-jabber-chat--pending-full-p nil "Non-nil while a full-JID chat buffer awaits daemon PM vs 1:1 resolution.")
+(defvar-local romacs-jabber-chat--reg-key nil "Exact key under which this buffer is stored in `romacs-jabber-chat--buffers'.")
+(defvar-local romacs-jabber-chat--pending-live-events nil "Queued bare-peer (KIND . MSG) events captured while `pending-full-p' or `loading-p' is non-nil.")
+(defvar-local romacs-jabber-chat--loading-p nil "Non-nil while an initial or reload history page is still in flight.")
+(defvar-local romacs-jabber-chat--load-failed-p nil "Non-nil when the last history load failed and should retry on reopen.")
+(defvar-local romacs-jabber-chat--wire-peer nil "Optional resource-qualified outbound wire JID for 1:1 DM buffers.")
 
 ;;; Keymaps & mode
 
@@ -68,15 +76,24 @@
   "M-p" #'romacs-jabber-chat-prev-message
   "C-c C-j" #'romacs-jabber-chat-compose
   "C-c C-r" #'romacs-jabber-chat-reply
+  "C-c ^" #'romacs-jabber-chat-goto-reply-target
   "C-c C-e" #'romacs-jabber-chat-edit
   "C-c +" #'romacs-jabber-chat-react
   "C-c C-d" #'romacs-jabber-chat-retract
   "C-c C-a" #'romacs-jabber-chat-upload
+  "C-c C-t" #'romacs-jabber-thread-browse
+  "C-c C-n" #'romacs-jabber-thread-start
   "C-c C-l" #'romacs-jabber-chat-load-older
   "C-c C-g" #'romacs-jabber-chat-sync-mam
   "C-c C-s" #'romacs-jabber-chat-search
   "C-c C-m" #'romacs-jabber-chat-muc-menu
   "C-c C-i" #'romacs-jabber-chat-info
+  "C-c C-u" #'romacs-jabber-chat-copy-url
+  "C-c C-x" #'romacs-jabber-chat-toggle-block
+  "C-c C-k" #'romacs-jabber-chat-truncate-top
+  "C-c =" #'romacs-jabber-chat-image-enlarge
+  "C-c -" #'romacs-jabber-chat-image-shrink
+  "C-c 0" #'romacs-jabber-chat-image-reset
   "C-c C-b" #'romacs-jabber
   "C-c }" #'romacs-jabber-next-unread
   "C-c {" #'romacs-jabber-prev-unread
@@ -85,42 +102,27 @@
 (keymap-popup-annotate romacs-jabber-chat-mode-map
   romacs-jabber-chat-compose "Compose message"
   romacs-jabber-chat-reply "Reply to message"
+  romacs-jabber-chat-goto-reply-target "Jump to reply target"
   romacs-jabber-chat-edit "Edit message"
   romacs-jabber-chat-react "React with emoji"
   romacs-jabber-chat-retract "Retract / moderate"
   romacs-jabber-chat-upload "Upload file"
+  romacs-jabber-thread-browse "Browse threads"
+  romacs-jabber-thread-start "New thread"
   romacs-jabber-chat-load-older "Load older history"
   romacs-jabber-chat-sync-mam "Sync server archive"
   romacs-jabber-chat-search "Search conversation"
   romacs-jabber-chat-muc-menu "Room actions"
   romacs-jabber-chat-info "Contact / room info"
+  romacs-jabber-chat-copy-url "Copy URL at point"
+  romacs-jabber-chat-toggle-block "Block / unblock peer"
+  romacs-jabber-chat-truncate-top "Truncate top lines"
   romacs-jabber "Roster"
-  romacs-jabber-chat-next-message "Next message"
-  romacs-jabber-chat-prev-message "Previous message"
   romacs-jabber-next-unread "Next unread chat"
   romacs-jabber-prev-unread "Previous unread chat")
 
-(defvar-keymap romacs-jabber-muc-actions-map
-  :doc "MUC room actions keymap."
-  "p" #'romacs-jabber-muc-show-participants
-  "t" #'romacs-jabber-muc-set-subject
-  "i" #'romacs-jabber-muc-invite
-  "b" #'romacs-jabber-muc-toggle-bookmark
-  "k" #'romacs-jabber-muc-kick
-  "B" #'romacs-jabber-muc-ban
-  "l" #'romacs-jabber-muc-leave)
-
-(keymap-popup-annotate romacs-jabber-muc-actions-map
-  romacs-jabber-muc-show-participants "Participants"
-  romacs-jabber-muc-set-subject "Set topic"
-  romacs-jabber-muc-invite "Invite user"
-  romacs-jabber-muc-toggle-bookmark "Bookmark room"
-  romacs-jabber-muc-kick "Kick nick"
-  romacs-jabber-muc-ban "Ban JID"
-  romacs-jabber-muc-leave "Leave room")
-
 (define-derived-mode romacs-jabber-chat-mode fundamental-mode "Jabber-Chat"
-  "Read-only text transcript mode for `romacs-jabber' 1-on-1 and MUC chats.
+  "Read-only text transcript mode for `romacs-jabber' 1-on-1, MUC, and thread chats.
 \\{romacs-jabber-chat-mode-map}"
   (setq-local buffer-read-only t
               truncate-lines nil
@@ -131,7 +133,8 @@
               romacs-jabber-chat--msg-index (make-hash-table :test #'eql)
               romacs-jabber-chat--entry-index (make-hash-table :test #'eql)
               romacs-jabber-chat--style-gens (make-hash-table :test #'eql)
-              romacs-jabber-chat--styled-cache (make-hash-table :test #'eql))
+              romacs-jabber-chat--styled-cache (make-hash-table :test #'eql)
+              romacs-jabber-chat--live-updated (make-hash-table :test #'eql))
   (goto-address-mode 1)
   (add-hook 'kill-buffer-hook #'romacs-jabber-chat--on-kill nil t))
 
@@ -153,16 +156,105 @@
 
 ;;; Buffer lifecycle & lookup
 
-(defun romacs-jabber-chat-find-buffer (account peer)
-  "Return the live chat buffer for ACCOUNT and PEER, or nil."
-  (let ((buf (gethash (cons account peer) romacs-jabber-chat--buffers)))
+(defun romacs-jabber-chat--norm-type (type)
+  "Normalize message TYPE to buffer conversation class (\"groupchat\" or \"chat\")."
+  (if (equal type "groupchat") "groupchat" "chat"))
+
+(defun romacs-jabber-chat--buf-key (account peer &optional thread-id type)
+  "Return canonical buffer registry key for ACCOUNT, PEER, THREAD-ID, and TYPE."
+  (let ((conv-type (romacs-jabber-chat--norm-type type)))
+    (if (and (stringp thread-id) (not (string-empty-p thread-id)))
+        (list account peer conv-type thread-id)
+      (list account peer conv-type))))
+
+(defun romacs-jabber-chat--find-exact (account peer &optional thread-id type)
+  "Return the exact registered live chat buffer for ACCOUNT, PEER, THREAD-ID, TYPE."
+  (let* ((norm (and type (romacs-jabber-chat--norm-type type)))
+         (buf (if norm
+                  (or (gethash (romacs-jabber-chat--buf-key account peer thread-id norm)
+                               romacs-jabber-chat--buffers)
+                      (let ((legacy (gethash (if (and (stringp thread-id) (not (string-empty-p thread-id)))
+                                                 (list account peer thread-id)
+                                               (cons account peer))
+                                             romacs-jabber-chat--buffers)))
+                        (and (buffer-live-p legacy)
+                             (equal (romacs-jabber-chat--norm-type
+                                     (buffer-local-value 'romacs-jabber-chat--type legacy))
+                                    norm)
+                             legacy)))
+                (or (gethash (romacs-jabber-chat--buf-key account peer thread-id "chat")
+                             romacs-jabber-chat--buffers)
+                    (gethash (romacs-jabber-chat--buf-key account peer thread-id "groupchat")
+                             romacs-jabber-chat--buffers)
+                    (gethash (if (and (stringp thread-id) (not (string-empty-p thread-id)))
+                                 (list account peer thread-id)
+                               (cons account peer))
+                             romacs-jabber-chat--buffers)))))
     (if (buffer-live-p buf) buf nil)))
+
+(defun romacs-jabber-chat--find-by-canonical-peer (account peer thread-id norm)
+  "Return any live registered buffer matching canonical ACCOUNT/PEER/THREAD-ID/NORM."
+  (catch 'found
+    (maphash
+     (lambda (_k b)
+       (when (and (buffer-live-p b)
+                  (not (buffer-local-value 'romacs-jabber-chat--pending-full-p b))
+                  (equal (buffer-local-value 'romacs-jabber-chat--account b) account)
+                  (equal (buffer-local-value 'romacs-jabber-chat--peer b) peer)
+                  (equal (buffer-local-value 'romacs-jabber-chat--thread-id b) thread-id)
+                  (or (null norm)
+                      (equal (romacs-jabber-chat--norm-type (buffer-local-value 'romacs-jabber-chat--type b)) norm)))
+         (throw 'found b)))
+     romacs-jabber-chat--buffers)
+    nil))
+
+(defun romacs-jabber-chat-find-buffer (account peer &optional thread-id type)
+  "Return the live chat buffer for ACCOUNT, PEER, THREAD-ID, and optional TYPE."
+  (let ((norm (and type (romacs-jabber-chat--norm-type type))))
+    (or (romacs-jabber-chat--find-exact account peer thread-id norm)
+        (romacs-jabber-chat--find-by-canonical-peer account peer thread-id norm))))
+
+(defun romacs-jabber-chat--known-room-p (account bare)
+  "Return non-nil when BARE on ACCOUNT is a known MUC room or bookmark."
+  (or (romacs-jabber-chat--find-exact account bare nil "groupchat")
+      (and (boundp 'romacs-jabber-roster--data)
+           (hash-table-p romacs-jabber-roster--data)
+           (cl-some (lambda (key)
+                      (cl-some (lambda (item)
+                                 (and (hash-table-p item)
+                                      (equal (gethash "account" item) account)
+                                      (equal (gethash "jid" item) bare)))
+                               (gethash key romacs-jabber-roster--data)))
+                    '("rooms" "bookmarks")))))
+
+(defun romacs-jabber-chat--filter-pending-events (peer)
+  "Keep only queued live events in current buffer whose `peer' equals PEER."
+  (setq romacs-jabber-chat--pending-live-events
+        (cl-remove-if-not (lambda (ev) (equal (gethash "peer" (cdr ev)) peer))
+                          romacs-jabber-chat--pending-live-events)))
+
+(defun romacs-jabber-chat--rekey-peer (buf new-peer is-muc-pm &optional wire-peer)
+  "Update BUF's canonical NEW-PEER after daemon resolution, keeping its open reg-key."
+  (when (and (buffer-live-p buf) (stringp new-peer) (not (string-empty-p new-peer)))
+    (with-current-buffer buf
+      (setq romacs-jabber-chat--peer new-peer
+            romacs-jabber-chat--pending-full-p nil
+            romacs-jabber-chat--is-muc-pm (and is-muc-pm t)
+            romacs-jabber-chat--wire-peer
+            (if is-muc-pm nil (or wire-peer romacs-jabber-chat--wire-peer)))
+      (when is-muc-pm
+        (romacs-jabber-chat--filter-pending-events new-peer)))))
 
 (defun romacs-jabber-chat--on-kill ()
   "Remove dying chat buffer from the registry."
   (when (and romacs-jabber-chat--account romacs-jabber-chat--peer)
-    (remhash (cons romacs-jabber-chat--account romacs-jabber-chat--peer)
-             romacs-jabber-chat--buffers)))
+    (let ((key (or romacs-jabber-chat--reg-key
+                   (romacs-jabber-chat--buf-key romacs-jabber-chat--account
+                                                romacs-jabber-chat--peer
+                                                romacs-jabber-chat--thread-id
+                                                romacs-jabber-chat--type))))
+      (when (eq (gethash key romacs-jabber-chat--buffers) (current-buffer))
+        (remhash key romacs-jabber-chat--buffers)))))
 
 (defun romacs-jabber-chat--configure-bug-reference (peer)
   "Enable `bug-reference-mode' if PEER matches `romacs-jabber-bug-reference-alist'."
@@ -172,25 +264,88 @@
                 bug-reference-url-format (nth 2 entry))
     (bug-reference-mode 1)))
 
-(defun romacs-jabber-chat-open (account peer &optional type title)
+(defun romacs-jabber-chat--resolve-open-target (account peer conv-type thread-id is-muc-pm)
+  "Resolve open parameters for ACCOUNT/PEER/CONV-TYPE/THREAD-ID/IS-MUC-PM.
+Every unresolved full JID keeps its own buffer until the daemon resolves it."
+  (let* ((bare-peer (car (split-string peer "/")))
+         (has-res (and (equal conv-type "chat") (string-match-p "/" peer)))
+         (existing (romacs-jabber-chat--find-exact account peer thread-id conv-type))
+         (existing-pm (and existing (buffer-local-value 'romacs-jabber-chat--is-muc-pm existing)))
+         (known-room (and has-res (not is-muc-pm) (not existing-pm)
+                          (romacs-jabber-chat--known-room-p account bare-peer)))
+         (effective-pm (or is-muc-pm existing-pm (and known-room t))))
+    (list :storage-peer peer
+          :wire-peer nil
+          :effective-pm (and effective-pm t)
+          :pending-full (and has-res (not effective-pm) t)
+          :existing existing)))
+
+(defun romacs-jabber-chat--promote-to-pm (buf full-peer)
+  "Promote BUF to a confirmed MUC PM targeting FULL-PEER and reload its PM history."
+  (with-current-buffer buf
+    (let* ((identity-changed (or (not romacs-jabber-chat--is-muc-pm)
+                                 (not (equal romacs-jabber-chat--peer full-peer))))
+           (needs-reload (or identity-changed
+                             romacs-jabber-chat--pending-full-p
+                             romacs-jabber-chat--load-failed-p)))
+      (setq romacs-jabber-chat--peer full-peer
+            romacs-jabber-chat--wire-peer nil
+            romacs-jabber-chat--is-muc-pm t
+            romacs-jabber-chat--pending-full-p nil)
+      (romacs-jabber-chat--filter-pending-events full-peer)
+      (when identity-changed
+        (romacs-jabber-chat--set-messages nil)
+        (romacs-jabber-chat--render-all buf nil t))
+      (when needs-reload
+        (romacs-jabber-chat--load-initial buf)
+        t))))
+
+(defun romacs-jabber-chat-open (account peer &optional type title thread-id thread-title is-muc-pm)
   "Open or switch to the chat buffer for ACCOUNT and PEER.
-TYPE is \"chat\" or \"groupchat\".  Loads history asynchronously."
-  (let* ((conv-type (or type "chat"))
-         (existing (romacs-jabber-chat-find-buffer account peer))
-         (buf (or existing
-                  (generate-new-buffer
-                   (format "*jabber:%s%s*"
-                           (if (equal conv-type "groupchat") "#" "")
-                           (or title peer))))))
-    (unless existing
+TYPE is \"chat\" or \"groupchat\".  Optional THREAD-ID scopes the buffer to an
+XEP-0201 thread, and IS-MUC-PM marks a MUC occupant private-message buffer.
+Unresolved full JIDs remain distinct until the daemon resolves MUC PM vs 1:1."
+  (let* ((conv-type (romacs-jabber-chat--norm-type type))
+         (info (romacs-jabber-chat--resolve-open-target account peer conv-type thread-id is-muc-pm))
+         (storage-peer (plist-get info :storage-peer))
+         (wire-peer (plist-get info :wire-peer))
+         (effective-pm (plist-get info :effective-pm))
+         (pending-full (plist-get info :pending-full))
+         (existing (plist-get info :existing))
+         (key (romacs-jabber-chat--buf-key account storage-peer thread-id conv-type))
+         (base-name (format "*jabber:%s%s%s*"
+                            (if (equal conv-type "groupchat") "#" "")
+                            (or title storage-peer)
+                            (if thread-id (format "/%s" (or thread-title thread-id)) "")))
+         (buf (or existing (generate-new-buffer base-name))))
+    (if existing
+        (with-current-buffer existing
+          (let ((reloaded nil))
+            (cond
+             ((equal conv-type "groupchat")
+              (setq romacs-jabber-chat--wire-peer nil
+                    romacs-jabber-chat--is-muc-pm nil
+                    romacs-jabber-chat--pending-full-p nil))
+             (effective-pm
+              (setq reloaded (romacs-jabber-chat--promote-to-pm existing peer)))
+             (wire-peer
+              (setq romacs-jabber-chat--wire-peer wire-peer)))
+            (when (and (not reloaded) romacs-jabber-chat--load-failed-p)
+              (romacs-jabber-chat--load-initial existing))))
       (with-current-buffer buf
         (romacs-jabber-chat-mode)
         (setq romacs-jabber-chat--account account
-              romacs-jabber-chat--peer peer
+              romacs-jabber-chat--peer storage-peer
+              romacs-jabber-chat--wire-peer wire-peer
               romacs-jabber-chat--type conv-type
-              romacs-jabber-chat--title (or title peer))
-        (puthash (cons account peer) buf romacs-jabber-chat--buffers)
-        (romacs-jabber-chat--configure-bug-reference peer)
+              romacs-jabber-chat--thread-id thread-id
+              romacs-jabber-chat--thread-title thread-title
+              romacs-jabber-chat--is-muc-pm effective-pm
+              romacs-jabber-chat--pending-full-p pending-full
+              romacs-jabber-chat--reg-key key
+              romacs-jabber-chat--title (or title storage-peer))
+        (puthash key buf romacs-jabber-chat--buffers)
+        (romacs-jabber-chat--configure-bug-reference storage-peer)
         (romacs-jabber-chat--load-initial buf)))
     (pop-to-buffer-same-window buf)
     (romacs-jabber-chat--mark-read buf)
@@ -199,205 +354,11 @@ TYPE is \"chat\" or \"groupchat\".  Loads history asynchronously."
 (defun romacs-jabber-chat-participants (buffer)
   "Return list of participant nick strings for MUC BUFFER."
   (when (buffer-live-p buffer)
-    (mapcar (lambda (p) (gethash "nick" p))
-            (buffer-local-value 'romacs-jabber-chat--participants buffer))))
+    (cl-loop for p in (buffer-local-value 'romacs-jabber-chat--participants buffer)
+             for n = (gethash "nick" p)
+             when (stringp n) collect n)))
 
-;;; Header & Pure Aligned Rendering
-
-(defun romacs-jabber-chat--header-line ()
-  "Build the semantic faced header line for the current chat buffer."
-  (let* ((is-muc (equal romacs-jabber-chat--type "groupchat"))
-         (glyph (if is-muc
-                    (romacs-jabber-look-room-glyph t)
-                  (romacs-jabber-look-presence-dot romacs-jabber-chat--show)))
-         (name (propertize (or romacs-jabber-chat--title romacs-jabber-chat--peer "")
-                           'face 'bold))
-         (meta (cond
-                (romacs-jabber-chat--typing
-                 (propertize (format " · %s typing…" romacs-jabber-chat--typing)
-                             'face 'romacs-jabber-typing))
-                (is-muc
-                 (let ((n (length romacs-jabber-chat--participants))
-                       (subj romacs-jabber-chat--subject))
-                   (propertize
-                    (concat (if (> n 0) (format " · %d online" n) "")
-                            (if (and subj (not (string-empty-p subj)))
-                                (format " · %s" (truncate-string-to-width subj 60 nil nil "…"))
-                              ""))
-                    'face 'romacs-jabber-muted)))
-                ((and romacs-jabber-chat--status (not (string-empty-p romacs-jabber-chat--status)))
-                 (propertize (format " · %s" romacs-jabber-chat--status)
-                             'face 'romacs-jabber-muted))
-                (t "")))
-         (sync (if romacs-jabber-chat--mam-syncing
-                   (propertize " · syncing…" 'face 'romacs-jabber-state)
-                 "")))
-    (concat " " glyph " " name meta sync)))
-
-(defun romacs-jabber-chat--day-separator (label first-p)
-  "Format a muted full-width day divider for LABEL."
-  (let ((rule (propertize " " 'face '(:strike-through t :inherit romacs-jabber-date-rule)
-                          'display '(space :align-to (- right 2)))))
-    (concat (if first-p "" "\n")
-            (propertize label 'face 'romacs-jabber-date-sep)
-            "  "
-            rule
-            "\n")))
-
-(defun romacs-jabber-chat--author-header (ts author self-p)
-  "Build the single canonical flush-left speaker header line."
-  (concat (propertize (romacs-jabber-look-time ts) 'face 'romacs-jabber-timestamp)
-          " "
-          (propertize author 'face (romacs-jabber-look-author-face author self-p))
-          "\n"))
-
-(defun romacs-jabber-chat--strip-reply-fallback (body reply-prev)
-  "Strip leading XEP-0461 `> ...' / `>> ...' fallback lines when REPLY-PREV is shown."
-  (if (not (hash-table-p reply-prev))
-      body
-    (let ((lines (split-string (or body "") "\n")))
-      (while (and lines (> (romacs-jabber-look--quote-depth (car lines)) 0))
-        (setq lines (cdr lines)))
-      (while (and lines (string-empty-p (string-trim (car lines))))
-        (setq lines (cdr lines)))
-      (if lines (string-join lines "\n") body))))
-
-(defun romacs-jabber-chat--format-reactions (msg)
-  "Render quiet glass reaction chips for MSG, or \"\"."
-  (let ((reacts (gethash "reactions" msg)))
-    (if (null reacts)
-        ""
-      (concat
-       (mapconcat
-        (lambda (r)
-          (propertize (format " %s %d " (gethash "emoji" r) (gethash "count" r))
-                      'face 'romacs-jabber-reaction
-                      'help-echo (string-join (gethash "senders" r) ", ")))
-        reacts " ")
-       "\n"))))
-
-(defun romacs-jabber-chat--format-oob (msg)
-  "Render OOB attachment lines for MSG when not already present in body."
-  (let ((oob (gethash "oob" msg))
-        (body (or (gethash "body" msg) "")))
-    (if (null oob)
-        ""
-      (let ((extra (cl-remove-if
-                    (lambda (item)
-                      (let ((url (gethash "url" item)))
-                        (and (stringp url) (string-search url body))))
-                    oob)))
-        (mapconcat
-         (lambda (item)
-           (let* ((url (gethash "url" item))
-                  (desc (gethash "desc" item))
-                  (txt (if (and desc (not (string-empty-p desc)))
-                           (format "[%s] %s" desc url)
-                         url)))
-             (concat (propertize txt 'face 'romacs-jabber-attachment) "\n")))
-         extra "")))))
-
-(defun romacs-jabber-chat--slab-meta-suffix (suffix)
-  "Build right-aligned SUFFIX string inside a code slab aligned to `(- right 2)'."
-  (let* ((trimmed (string-trim-left suffix))
-         (w (string-width trimmed))
-         (gap (propertize " "
-                          'face 'romacs-jabber-style-block
-                          'display (list 'space :align-to (list '- 'right (+ 4 w))))))
-    (add-face-text-property 0 (length trimmed) 'romacs-jabber-style-block t trimmed)
-    (concat gap trimmed (romacs-jabber-chat--slab-pad))))
-
-(defun romacs-jabber-chat--slab-pad ()
-  "Pad a code slab line cleanly to the same right edge `(- right 2)' as day rules."
-  (propertize " "
-              'face 'romacs-jabber-style-block
-              'display '(space :align-to (- right 2))))
-
-(defun romacs-jabber-chat--format-body-lines (body suffix)
-  "Format flush-left BODY lines with subtle code slabs and optional SUFFIX."
-  (let* ((code-pfx (concat (propertize "▎" 'face '(romacs-jabber-muted romacs-jabber-style-block))
-                           (propertize " " 'face 'romacs-jabber-style-block)))
-         (lines (split-string (or body "") "\n"))
-         (last-idx (1- (length lines)))
-         (idx 0))
-    (mapconcat
-     (lambda (ln)
-       (let* ((is-code (get-text-property 0 'romacs-jabber-code-line ln))
-              (is-last (= idx last-idx))
-              (tail (cond
-                     ((and is-code is-last (not (string-empty-p suffix)))
-                      (romacs-jabber-chat--slab-meta-suffix suffix))
-                     (is-code
-                      (romacs-jabber-chat--slab-pad))
-                     (is-last suffix)
-                     (t "")))
-              (line-str (concat (if is-code code-pfx "") ln tail "\n")))
-         (setq idx (1+ idx))
-         (when is-code
-           (add-face-text-property (length code-pfx) (1- (length line-str))
-                                   'romacs-jabber-style-block t line-str))
-         line-str))
-     lines "")))
-
-(defun romacs-jabber-chat--msg-has-block-p (msg)
-  "Non-nil when non-retracted MSG contains a visual block (fenced code or reactions)."
-  (and (hash-table-p msg)
-       (not (eq (gethash "retracted" msg) t))
-       (or (string-match-p "^```" (or (gethash "body" msg) ""))
-           (gethash "reactions" msg))))
-
-(defun romacs-jabber-chat--format-message (msg styled-body prev-msg)
-  "Format one message hash table MSG flush-left for clean visual wrapping."
-  (let* ((id (gethash "id" msg))
-         (ts (gethash "timestamp" msg))
-         (dir (gethash "direction" msg))
-         (self-p (equal dir "out"))
-         (author (or (gethash "sender_nick" msg)
-                     (if self-p "me" (gethash "peer" msg))))
-         (same-day (and prev-msg
-                        (equal (romacs-jabber-look-date-day ts)
-                               (romacs-jabber-look-date-day (gethash "timestamp" prev-msg)))))
-         (grouped (and same-day prev-msg
-                       (equal author (or (gethash "sender_nick" prev-msg)
-                                         (if (equal (gethash "direction" prev-msg) "out")
-                                             "me" (gethash "peer" prev-msg))))
-                       (< (- (or ts 0) (or (gethash "timestamp" prev-msg) 0)) 300)))
-         (day-banner (if same-day "" (romacs-jabber-chat--day-separator
-                                      (romacs-jabber-look-date-day ts) (null prev-msg))))
-         (retracted (eq (gethash "retracted" msg) t))
-         (edited-tag (if (and (not retracted) (eq (gethash "edited" msg) t))
-                         (propertize " (edited)" 'face 'romacs-jabber-muted)
-                       ""))
-         (receipt (romacs-jabber-look-receipt msg))
-         (prev-has-block (and grouped (romacs-jabber-chat--msg-has-block-p prev-msg)))
-         (gap (if (or (and (not grouped) prev-msg same-day) prev-has-block) "\n" ""))
-         (header (if grouped
-                     ""
-                   (romacs-jabber-chat--author-header ts author self-p)))
-         (reply-prev (gethash "reply_preview" msg))
-         (reply-line (if (hash-table-p reply-prev)
-                         (concat
-                          (propertize
-                           (format "↳ %s: %s"
-                                   (or (gethash "sender_nick" reply-prev) "?")
-                                   (romacs-jabber-look-plain-preview (gethash "body" reply-prev) 68))
-                           'face 'romacs-jabber-reply-quote)
-                          "\n")
-                       ""))
-         (raw-body (if retracted
-                       (propertize "message retracted" 'face 'romacs-jabber-retracted)
-                     (romacs-jabber-chat--strip-reply-fallback
-                      (or styled-body (gethash "body" msg) "")
-                      reply-prev)))
-         (meta-suffix (concat edited-tag receipt))
-         (body-block (romacs-jabber-chat--format-body-lines raw-body meta-suffix))
-         (span (propertize
-                (concat header reply-line body-block
-                        (romacs-jabber-chat--format-oob msg)
-                        (romacs-jabber-chat--format-reactions msg))
-                'romacs-jabber-msg-span id))
-         (block (concat day-banner gap span)))
-    (propertize block 'romacs-jabber-msg-id id)))
+;;; Span indexing, caching, and anchored rendering
 
 (defun romacs-jabber-chat--span-bounds-near (pos)
   "Return (ID BEG . END) of the `romacs-jabber-msg-span' at POS in O(1), or nil."
@@ -540,6 +501,10 @@ TYPE is \"chat\" or \"groupchat\".  Loads history asynchronously."
              (prev nil))
         (with-silent-modifications
           (let ((inhibit-read-only t))
+            (cl-incf romacs-jabber-media--generation)
+            (remove-overlays (point-min) (point-max) 'romacs-jabber-media t)
+            (when (hash-table-p romacs-jabber-media--previewed-urls)
+              (clrhash romacs-jabber-media--previewed-urls))
             (erase-buffer)
             (when romacs-jabber-chat--has-more
               (insert (propertize "··· earlier history ···\n\n" 'face 'romacs-jabber-muted)))
@@ -557,9 +522,9 @@ TYPE is \"chat\" or \"groupchat\".  Loads history asynchronously."
                                      s))))
                   (when entry (aset entry 2 beg))
                   (insert (romacs-jabber-chat--format-message m styled prev))
+                  (romacs-jabber-media-hydrate-message buf m)
                   (setq prev m)))
               (setq romacs-jabber-chat--end-marker (point-marker))
-              ;; Bottom breathing room so a 2-line floating composer never crowds the last line.
               (insert "\n\n\n"))))
         (cond
          (at-end (romacs-jabber-chat--goto-last-message win))
@@ -572,77 +537,125 @@ TYPE is \"chat\" or \"groupchat\".  Loads history asynchronously."
 
 ;;; Async loading & live updates
 
-(defun romacs-jabber-chat--merge-loaded-messages (loaded existing)
+(defun romacs-jabber-chat--merge-loaded-messages (loaded existing &optional load-gen)
   "Combine LOADED page with EXISTING messages in exact chronological (timestamp, id) order.
-Prefers EXISTING records when an ID is already present so fresher live edits win."
+Fresh LOADED rows replace stale EXISTING copies unless EXISTING received a live
+update at or after LOAD-GEN."
   (let ((by-id (make-hash-table :test #'eql))
+        (live-tbl (and (hash-table-p romacs-jabber-chat--live-updated)
+                       romacs-jabber-chat--live-updated))
         (out nil))
+    (dolist (m existing) (puthash (gethash "id" m) m by-id))
     (dolist (m loaded)
-      (puthash (gethash "id" m) m by-id))
-    (dolist (m existing)
-      (puthash (gethash "id" m) m by-id))
+      (let* ((id (gethash "id" m))
+             (updated-gen (and live-tbl (gethash id live-tbl))))
+        (unless (and load-gen updated-gen (>= updated-gen load-gen) (gethash id by-id))
+          (puthash id m by-id)
+          (when (hash-table-p romacs-jabber-chat--style-gens)
+            (romacs-jabber-chat--bump-style-gen id)))))
     (maphash (lambda (_id m) (push m out)) by-id)
     (sort out (lambda (a b)
                 (let ((ta (or (gethash "timestamp" a) 0))
                       (tb (or (gethash "timestamp" b) 0)))
-                  (if (/= ta tb)
-                      (< ta tb)
-                    (< (or (gethash "id" a) 0) (or (gethash "id" b) 0))))))))
+                  (if (/= ta tb) (< ta tb) (< (or (gethash "id" a) 0) (or (gethash "id" b) 0))))))))
+
+(defun romacs-jabber-chat--replay-pending-events (buf events)
+  "Apply queued EVENTS matching BUF's resolved canonical peer in order."
+  (let ((canon (buffer-local-value 'romacs-jabber-chat--peer buf)))
+    (dolist (ev events)
+      (let ((kind (car ev))
+            (msg (cdr ev)))
+        (when (equal (gethash "peer" msg) canon)
+          (pcase kind
+            ('received (romacs-jabber-chat--deliver-message-to-buf buf msg))
+            ('updated (romacs-jabber-chat--deliver-update-to-buf buf msg))))))))
+
+(defun romacs-jabber-chat--apply-loaded-page (buf gen msgs has-more preserve-position)
+  "Style and render LOADED page MSGS into BUF if GEN is still current."
+  (romacs-jabber-worker-style-batch
+   msgs
+   (lambda (styled-map)
+     (when (and (buffer-live-p buf)
+                (= gen (buffer-local-value 'romacs-jabber-chat--generation buf)))
+       (let ((stay-bottom nil)
+             (queued nil))
+         (with-current-buffer buf
+           (setq stay-bottom (or (not preserve-position)
+                                 (romacs-jabber-chat--at-end-p (get-buffer-window buf t)))
+                 romacs-jabber-chat--has-more has-more)
+           (romacs-jabber-chat--merge-styled-cache styled-map msgs)
+           (romacs-jabber-chat--set-messages
+            (romacs-jabber-chat--merge-loaded-messages msgs romacs-jabber-chat--messages gen)))
+         (romacs-jabber-chat--render-all buf nil stay-bottom)
+         (setq queued (with-current-buffer buf
+                        (setq romacs-jabber-chat--loading-p nil)
+                        (prog1 (nreverse romacs-jabber-chat--pending-live-events)
+                          (setq romacs-jabber-chat--pending-live-events nil))))
+         (when queued
+           (romacs-jabber-chat--replay-pending-events buf queued)))
+       (unless preserve-position
+         (romacs-jabber-chat--mark-read buf))))))
+
+(defun romacs-jabber-chat--load-participants (buf acc peer)
+  "Fetch MUC participant roster and subject for BUF."
+  (romacs-jabber-rpc-request
+   "muc.participants" (romacs-jabber-rpc-object "account" acc "room" peer)
+   (lambda (res err)
+     (cond
+      (err (message "Failed to load room participants: %s" (romacs-jabber-rpc-error-message err)))
+      ((and res (buffer-live-p buf))
+       (with-current-buffer buf
+         (setq romacs-jabber-chat--participants (gethash "participants" res)
+               romacs-jabber-chat--subject (gethash "subject" res))
+         (force-mode-line-update)))))))
 
 (defun romacs-jabber-chat--load-initial (buf &optional preserve-position)
-  "Load message page for BUF asynchronously, styling via worker VM.
-When PRESERVE-POSITION is non-nil (e.g. reload after MAM archive sync), retains
-already-loaded depth, merges chronologically, and never steals point."
+  "Load message page for BUF asynchronously, styling via worker VM."
   (with-current-buffer buf
+    (setq romacs-jabber-chat--loading-p t
+          romacs-jabber-chat--load-failed-p nil)
     (let ((gen (cl-incf romacs-jabber-chat--generation))
           (acc romacs-jabber-chat--account)
-          (peer romacs-jabber-chat--peer)
+          (peer (or romacs-jabber-chat--wire-peer romacs-jabber-chat--peer))
+          (tid romacs-jabber-chat--thread-id)
           (is-muc (equal romacs-jabber-chat--type "groupchat"))
+          (is-pm romacs-jabber-chat--is-muc-pm)
           (limit (if preserve-position
-                     (max romacs-jabber-backlog-number
-                          (+ (length romacs-jabber-chat--messages) 50))
+                     (max romacs-jabber-backlog-number (+ (length romacs-jabber-chat--messages) 50))
                    romacs-jabber-backlog-number)))
       (romacs-jabber-rpc-request
        "messages.list"
-       (romacs-jabber-rpc-object "account" acc "peer" peer "limit" limit)
+       (romacs-jabber-rpc-object
+        "account" acc "peer" peer "limit" limit
+        "thread_id" (or tid :omit)
+        "is_muc_pm" (if is-pm t :omit))
        (lambda (res err)
          (cond
-          (err (message "Failed to load messages for %s: %s"
-                        peer (romacs-jabber-rpc-error-message err)))
+          (err
+           (when (and (buffer-live-p buf)
+                      (= gen (buffer-local-value 'romacs-jabber-chat--generation buf)))
+             (with-current-buffer buf
+               (setq romacs-jabber-chat--loading-p nil
+                     romacs-jabber-chat--load-failed-p t
+                     romacs-jabber-chat--pending-live-events nil)))
+           (message "Failed to load messages for %s: %s" peer (romacs-jabber-rpc-error-message err)))
           ((and res (buffer-live-p buf)
                 (= gen (buffer-local-value 'romacs-jabber-chat--generation buf)))
-           (let ((msgs (gethash "messages" res))
-                 (has-more (eq (gethash "has_more" res) t)))
-             (romacs-jabber-worker-style-batch
-              msgs
-              (lambda (styled-map)
-                (when (and (buffer-live-p buf)
-                           (= gen (buffer-local-value 'romacs-jabber-chat--generation buf)))
-                  (let ((stay-bottom nil))
-                    (with-current-buffer buf
-                      (setq stay-bottom (or (not preserve-position)
-                                            (romacs-jabber-chat--at-end-p (get-buffer-window buf t)))
-                            romacs-jabber-chat--has-more has-more)
-                      (romacs-jabber-chat--merge-styled-cache styled-map msgs)
-                      (romacs-jabber-chat--set-messages
-                       (romacs-jabber-chat--merge-loaded-messages
-                        msgs romacs-jabber-chat--messages)))
-                    (romacs-jabber-chat--render-all buf nil stay-bottom))
-                  (unless preserve-position
-                    (romacs-jabber-chat--mark-read buf))))))))))
+           (let ((res-peer (gethash "peer" res)))
+             (cond
+              ((and (buffer-local-value 'romacs-jabber-chat--is-muc-pm buf)
+                    (stringp res-peer)
+                    (not (equal res-peer (buffer-local-value 'romacs-jabber-chat--peer buf))))
+               (romacs-jabber-chat--load-initial buf preserve-position))
+              (t
+               (when (and res-peer (buffer-local-value 'romacs-jabber-chat--pending-full-p buf))
+                 (if (eq (gethash "is_muc_pm" res) t)
+                     (romacs-jabber-chat--rekey-peer buf res-peer t)
+                   (romacs-jabber-chat--rekey-peer buf res-peer nil peer)))
+               (romacs-jabber-chat--apply-loaded-page
+                buf gen (gethash "messages" res) (eq (gethash "has_more" res) t) preserve-position))))))))
       (when (and is-muc (not preserve-position))
-        (romacs-jabber-rpc-request
-         "muc.participants"
-         (romacs-jabber-rpc-object "account" acc "room" peer)
-         (lambda (res err)
-           (cond
-            (err (message "Failed to load room participants: %s"
-                          (romacs-jabber-rpc-error-message err)))
-            ((and res (buffer-live-p buf))
-             (with-current-buffer buf
-               (setq romacs-jabber-chat--participants (gethash "participants" res)
-                     romacs-jabber-chat--subject (gethash "subject" res))
-               (force-mode-line-update))))))))))
+        (romacs-jabber-chat--load-participants buf acc peer)))))
 
 (defun romacs-jabber-chat--mark-read (buf)
   "Mark BUF's conversation read on the daemon and send displayed chat marker."
@@ -652,148 +665,248 @@ already-loaded depth, merges chronologically, and never steals point."
        "messages.mark_read"
        (romacs-jabber-rpc-object
         "account" romacs-jabber-chat--account
-        "peer" romacs-jabber-chat--peer
+        "peer" (or romacs-jabber-chat--wire-peer romacs-jabber-chat--peer)
         "type" romacs-jabber-chat--type
+        "is_muc_pm" (if romacs-jabber-chat--is-muc-pm t :omit)
         "message_id" (or romacs-jabber-chat--last-in-id :omit))))))
 
+(defun romacs-jabber-chat--msg-before-p (a b)
+  "Return non-nil when message A sorts chronologically before B by (timestamp, id)."
+  (let ((ta (or (gethash "timestamp" a) 0))
+        (tb (or (gethash "timestamp" b) 0)))
+    (or (< ta tb)
+        (and (= ta tb) (< (or (gethash "id" a) 0) (or (gethash "id" b) 0))))))
+
 (defun romacs-jabber-chat--insert-live-message (buf msg styled &optional cache-p)
-  "Insert live MSG with STYLED text into BUF in O(1) time.
-Only caches STYLED in `romacs-jabber-chat--styled-cache' when CACHE-P is non-nil."
+  "Insert live MSG with STYLED text into BUF, keeping chronological (timestamp, id) order."
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (let ((id (gethash "id" msg)))
         (unless (gethash id romacs-jabber-chat--msg-index)
-          (let* ((prev (car romacs-jabber-chat--tail))
-                 (win (get-buffer-window buf t))
-                 (end-pos (if (markerp romacs-jabber-chat--end-marker)
-                              (marker-position romacs-jabber-chat--end-marker)
-                            (point-max)))
-                 (at-end (romacs-jabber-chat--at-end-p win))
-                 (entry (romacs-jabber-chat--append-msg msg))
-                 (formatted (romacs-jabber-chat--format-message msg styled prev)))
-            (when cache-p
-              (romacs-jabber-chat--cache-put id (gethash "body" msg) styled))
-            (setq romacs-jabber-chat--typing nil)
-            (with-silent-modifications
-              (let ((inhibit-read-only t))
-                (save-excursion
-                  (if (null prev)
-                      (progn
-                        (erase-buffer)
+          (let ((prev (car romacs-jabber-chat--tail)))
+            (if (and prev (romacs-jabber-chat--msg-before-p msg prev))
+                (progn
+                  (when cache-p
+                    (romacs-jabber-chat--cache-put id (gethash "body" msg) styled))
+                  (romacs-jabber-chat--set-messages
+                   (romacs-jabber-chat--merge-loaded-messages (list msg) romacs-jabber-chat--messages))
+                  (romacs-jabber-chat--render-all buf nil nil)
+                  (romacs-jabber-media-hydrate-message buf msg)
+                  (gethash id romacs-jabber-chat--entry-index))
+              (let* ((win (get-buffer-window buf t))
+                     (end-pos (if (markerp romacs-jabber-chat--end-marker)
+                                  (marker-position romacs-jabber-chat--end-marker)
+                                (point-max)))
+                     (at-end (romacs-jabber-chat--at-end-p win))
+                     (entry (romacs-jabber-chat--append-msg msg))
+                     (formatted (romacs-jabber-chat--format-message msg styled prev)))
+                (when cache-p
+                  (romacs-jabber-chat--cache-put id (gethash "body" msg) styled))
+                (setq romacs-jabber-chat--typing nil
+                      romacs-jabber-chat--rtt-text nil)
+                (with-silent-modifications
+                  (let ((inhibit-read-only t))
+                    (save-excursion
+                      (if (null prev)
+                          (progn
+                            (erase-buffer)
+                            (aset entry 2 (point-marker))
+                            (insert formatted)
+                            (setq romacs-jabber-chat--end-marker (point-marker))
+                            (insert "\n\n\n"))
+                        (goto-char end-pos)
                         (aset entry 2 (point-marker))
                         (insert formatted)
-                        (setq romacs-jabber-chat--end-marker (point-marker))
-                        (insert "\n\n\n"))
-                    (goto-char end-pos)
-                    (aset entry 2 (point-marker))
-                    (insert formatted)
-                    (if (markerp romacs-jabber-chat--end-marker)
-                        (set-marker romacs-jabber-chat--end-marker (point))
-                      (setq romacs-jabber-chat--end-marker (point-marker)))))))
-            (when at-end
-              (romacs-jabber-chat--goto-last-message win))
-            (when (eq (window-buffer (selected-window)) buf)
-              (romacs-jabber-chat--mark-read buf))
-            entry))))))
+                        (if (markerp romacs-jabber-chat--end-marker)
+                            (set-marker romacs-jabber-chat--end-marker (point))
+                          (setq romacs-jabber-chat--end-marker (point-marker)))))))
+                (romacs-jabber-media-hydrate-message buf msg)
+                (when at-end
+                  (romacs-jabber-chat--goto-last-message win))
+                (when (eq (window-buffer (selected-window)) buf)
+                  (romacs-jabber-chat--mark-read buf))
+                entry))))))))
+
+(defun romacs-jabber-chat--target-buffers (acc peer &optional thread-id type)
+  "Return all live buffers matching ACCOUNT, PEER, optional THREAD-ID, and TYPE."
+  (let* ((norm (and type (romacs-jabber-chat--norm-type type)))
+         (out nil))
+    (dolist (tid (if thread-id (list nil thread-id) (list nil)))
+      (when-let* ((b (romacs-jabber-chat-find-buffer acc peer tid norm)))
+        (cl-pushnew b out :test #'eq)))
+    (maphash
+     (lambda (_k b)
+       (when (and (buffer-live-p b)
+                  (equal (buffer-local-value 'romacs-jabber-chat--account b) acc)
+                  (equal (buffer-local-value 'romacs-jabber-chat--peer b) peer)
+                  (or (null norm)
+                      (equal (romacs-jabber-chat--norm-type (buffer-local-value 'romacs-jabber-chat--type b)) norm))
+                  (let ((btid (buffer-local-value 'romacs-jabber-chat--thread-id b)))
+                    (or (null btid) (and thread-id (equal btid thread-id)))))
+         (cl-pushnew b out :test #'eq)))
+     romacs-jabber-chat--buffers)
+    (nreverse out)))
+
+(defun romacs-jabber-chat--stash-pending-event (kind msg delivered)
+  "Queue bare-peer KIND/MSG onto pending full-JID buffers not in DELIVERED."
+  (let ((acc (gethash "account" msg))
+        (peer (gethash "peer" msg))
+        (tid (gethash "thread_id" msg))
+        (norm (romacs-jabber-chat--norm-type (gethash "type" msg))))
+    (when (and (equal norm "chat") (stringp peer) (not (string-match-p "/" peer)))
+      (maphash
+       (lambda (_k b)
+         (when (and (buffer-live-p b)
+                    (not (memq b delivered))
+                    (buffer-local-value 'romacs-jabber-chat--pending-full-p b)
+                    (equal (buffer-local-value 'romacs-jabber-chat--account b) acc)
+                    (equal (buffer-local-value 'romacs-jabber-chat--type b) "chat")
+                    (equal (car (split-string (or (buffer-local-value 'romacs-jabber-chat--peer b) "") "/")) peer)
+                    (let ((btid (buffer-local-value 'romacs-jabber-chat--thread-id b)))
+                      (or (null btid) (and tid (equal btid tid)))))
+           (with-current-buffer b
+             (push (cons kind msg) romacs-jabber-chat--pending-live-events))))
+       romacs-jabber-chat--buffers))))
+
+(defun romacs-jabber-chat--deliver-message-to-buf (buf msg)
+  "Insert live MSG into single BUF, offloading heavy styling to a worker VM."
+  (let ((id (gethash "id" msg)))
+    (unless (gethash id (buffer-local-value 'romacs-jabber-chat--msg-index buf))
+      (if (romacs-jabber-worker-heavy-p msg)
+          (when (romacs-jabber-chat--insert-live-message buf msg (or (gethash "body" msg) "") nil)
+            (let ((gen (with-current-buffer buf (romacs-jabber-chat--bump-style-gen id))))
+              (romacs-jabber-worker-style-one
+               msg (lambda (styled)
+                     (when (buffer-live-p buf)
+                       (with-current-buffer buf
+                         (when (eql (gethash id romacs-jabber-chat--style-gens) gen)
+                           (when-let* ((cur (gethash id romacs-jabber-chat--msg-index)))
+                             (romacs-jabber-chat--apply-live-update buf cur styled nil t)))))))))
+        (romacs-jabber-chat--insert-live-message
+         buf msg (romacs-jabber-look-style-body (or (gethash "body" msg) "") t) t)))))
 
 (defun romacs-jabber-chat-handle-message (msg)
   "Append live MSG in exact arrival order in O(1), offloading heavy styling to a worker VM."
-  (when-let* ((buf (romacs-jabber-chat-find-buffer (gethash "account" msg)
-                                                   (gethash "peer" msg))))
-    (let ((id (gethash "id" msg)))
-      (unless (gethash id (buffer-local-value 'romacs-jabber-chat--msg-index buf))
-        (if (romacs-jabber-worker-heavy-p msg)
-            ;; Reserve exact ordered slot immediately without caching unstyled placeholder.
-            (when (romacs-jabber-chat--insert-live-message
-                   buf msg (or (gethash "body" msg) "") nil)
-              (let ((gen (with-current-buffer buf (romacs-jabber-chat--bump-style-gen id))))
+  (let ((bufs (romacs-jabber-chat--target-buffers
+               (gethash "account" msg) (gethash "peer" msg) (gethash "thread_id" msg) (gethash "type" msg))))
+    (dolist (buf bufs)
+      (romacs-jabber-chat--deliver-message-to-buf buf msg))
+    (romacs-jabber-chat--stash-pending-event 'received msg bufs)))
+
+(defun romacs-jabber-chat--replace-span (buf cell beg-mk beg formatted)
+  "Replace message span at BEG in BUF with FORMATTED, preserving markers, point, and window-start."
+  (let* ((end (or (next-single-property-change beg 'romacs-jabber-msg-id) (point-max)))
+         (win (get-buffer-window buf t))
+         (pt-before (point))
+         (pt-in-span (and (>= pt-before beg) (< pt-before end)))
+         (pt-offset (- pt-before beg))
+         (ws-before (and win (window-start win)))
+         (ws-in-span (and ws-before (>= ws-before beg) (< ws-before end)))
+         (ws-offset (and ws-before (- ws-before beg)))
+         (new-end nil))
+    (with-silent-modifications
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (goto-char beg)
+          (delete-region beg end)
+          (set-marker beg-mk beg)
+          (insert formatted)
+          (setq new-end (point))
+          (romacs-jabber-chat--sync-next-marker cell new-end))))
+    (when (and pt-in-span new-end)
+      (let ((restored (min (max beg (+ beg pt-offset)) (max beg (1- new-end)))))
+        (goto-char restored)
+        (when win (set-window-point win restored))))
+    (when (and ws-in-span win new-end)
+      (set-window-start win (min (max beg (+ beg ws-offset)) (max beg (1- new-end))) t))))
+
+(defun romacs-jabber-chat--sync-next-marker (cell new-end)
+  "Keep end-marker or next message's start marker pinned at NEW-END after replacing CELL."
+  (if (eq cell romacs-jabber-chat--tail)
+      (if (markerp romacs-jabber-chat--end-marker)
+          (set-marker romacs-jabber-chat--end-marker new-end)
+        (setq romacs-jabber-chat--end-marker (copy-marker new-end)))
+    (when-let* ((next-msg (cadr cell))
+                (next-entry (gethash (gethash "id" next-msg) romacs-jabber-chat--entry-index)))
+      (if (markerp (aref next-entry 2))
+          (set-marker (aref next-entry 2) new-end)
+        (aset next-entry 2 (copy-marker new-end))))))
+
+(defun romacs-jabber-chat--resync-following-msg (buf next-msg)
+  "Re-render NEXT-MSG in BUF after preceding block-gap change."
+  (let* ((cached (romacs-jabber-chat--cache-get next-msg))
+         (heavy-miss (and (null cached) (romacs-jabber-worker-heavy-p next-msg)))
+         (next-styled (cond
+                       (cached cached)
+                       (heavy-miss (or (gethash "body" next-msg) ""))
+                       (t (romacs-jabber-look-style-body (or (gethash "body" next-msg) "") t)))))
+    (romacs-jabber-chat--apply-live-update
+     buf next-msg next-styled nil (if heavy-miss 'skip t))))
+
+(defun romacs-jabber-chat--apply-live-update (buf msg styled &optional force-gap-sync cache-p)
+  "Replace an existing message's buffer region in BUF in O(1), keeping subsequent markers exact."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when-let* ((id (gethash "id" msg))
+                  (entry (gethash id romacs-jabber-chat--entry-index)))
+        (let* ((cell (aref entry 0))
+               (old-msg (car cell))
+               (prev-cell (aref entry 1))
+               (beg-mk (aref entry 2))
+               (beg (and (markerp beg-mk) (marker-position beg-mk)))
+               (prev (and prev-cell (car prev-cell)))
+               (block-changed (or force-gap-sync
+                                  (not (eq (not (romacs-jabber-chat--msg-has-block-p old-msg))
+                                           (not (romacs-jabber-chat--msg-has-block-p msg)))))))
+          (setcar cell msg)
+          (puthash id msg romacs-jabber-chat--msg-index)
+          (unless (eq cache-p 'skip)
+            (romacs-jabber-chat--cache-put id (gethash "body" msg) styled))
+          (when (and beg (eql (get-text-property beg 'romacs-jabber-msg-id) id))
+            (romacs-jabber-chat--replace-span
+             buf cell beg-mk beg (romacs-jabber-chat--format-message msg styled prev))
+            (romacs-jabber-media-reconcile-message buf msg)
+            (when (and block-changed (cadr cell))
+              (romacs-jabber-chat--resync-following-msg buf (cadr cell)))))))))
+
+(defun romacs-jabber-chat--deliver-update-to-buf (buf msg)
+  "Replace an existing message's buffer region in single BUF in O(1).
+If BUF has not yet rendered the initial history page, queue MSG for replay."
+  (when-let* ((id (gethash "id" msg)))
+    (let ((entry (gethash id (buffer-local-value 'romacs-jabber-chat--entry-index buf))))
+      (if (null entry)
+          (when (buffer-local-value 'romacs-jabber-chat--loading-p buf)
+            (with-current-buffer buf
+              (push (cons 'updated msg) romacs-jabber-chat--pending-live-events)))
+        (let* ((old-msg (car (aref entry 0)))
+               (gap-changed (not (eq (not (romacs-jabber-chat--msg-has-block-p old-msg))
+                                     (not (romacs-jabber-chat--msg-has-block-p msg)))))
+               (gen (with-current-buffer buf
+                      (setcar (aref entry 0) msg)
+                      (puthash id msg romacs-jabber-chat--msg-index)
+                      (when (hash-table-p romacs-jabber-chat--live-updated)
+                        (puthash id romacs-jabber-chat--generation romacs-jabber-chat--live-updated))
+                      (romacs-jabber-chat--bump-style-gen id))))
+          (if (romacs-jabber-worker-heavy-p msg)
+              (let ((orig-body (or (gethash "body" msg) "")))
                 (romacs-jabber-worker-style-one
                  msg (lambda (styled)
                        (when (buffer-live-p buf)
                          (with-current-buffer buf
-                           (when (eql (gethash id romacs-jabber-chat--style-gens) gen)
-                             (when-let* ((cur (gethash id romacs-jabber-chat--msg-index)))
-                               (romacs-jabber-chat--apply-live-update buf cur styled nil t)))))))))
-          (romacs-jabber-chat--insert-live-message
-           buf msg (romacs-jabber-look-style-body (or (gethash "body" msg) "") t) t))))))
-
-(defun romacs-jabber-chat--apply-live-update (buf msg styled &optional force-gap-sync cache-p)
-  "Replace an existing message's buffer region in BUF in O(1), keeping subsequent markers exact.
-Caches STYLED in `romacs-jabber-chat--styled-cache' unless CACHE-P is explicitly `skip'."
-  (when (buffer-live-p buf)
-    (with-current-buffer buf
-      (let* ((id (gethash "id" msg))
-             (entry (gethash id romacs-jabber-chat--entry-index)))
-        (when entry
-          (let* ((cell (aref entry 0))
-                 (old-msg (car cell))
-                 (prev-cell (aref entry 1))
-                 (beg-mk (aref entry 2))
-                 (beg (and (markerp beg-mk) (marker-position beg-mk)))
-                 (prev (and prev-cell (car prev-cell)))
-                 (block-changed (or force-gap-sync
-                                    (not (eq (not (romacs-jabber-chat--msg-has-block-p old-msg))
-                                             (not (romacs-jabber-chat--msg-has-block-p msg)))))))
-            (setcar cell msg)
-            (puthash id msg romacs-jabber-chat--msg-index)
-            (unless (eq cache-p 'skip)
-              (romacs-jabber-chat--cache-put id (gethash "body" msg) styled))
-            (when (and beg (eql (get-text-property beg 'romacs-jabber-msg-id) id))
-              (let* ((end (or (next-single-property-change beg 'romacs-jabber-msg-id)
-                              (point-max)))
-                     (formatted (romacs-jabber-chat--format-message msg styled prev)))
-                (with-silent-modifications
-                  (let ((inhibit-read-only t))
-                    (save-excursion
-                      (goto-char beg)
-                      (delete-region beg end)
-                      (set-marker beg-mk beg)
-                      (insert formatted)
-                      (let ((new-end (point)))
-                        (if (eq cell romacs-jabber-chat--tail)
-                            (if (markerp romacs-jabber-chat--end-marker)
-                                (set-marker romacs-jabber-chat--end-marker new-end)
-                              (setq romacs-jabber-chat--end-marker (copy-marker new-end)))
-                          (when-let* ((next-msg (cadr cell))
-                                      (next-entry (gethash (gethash "id" next-msg)
-                                                           romacs-jabber-chat--entry-index)))
-                            (if (markerp (aref next-entry 2))
-                                (set-marker (aref next-entry 2) new-end)
-                              (aset next-entry 2 (copy-marker new-end)))))))))
-                (when (and block-changed (cadr cell))
-                  (let* ((next-msg (cadr cell))
-                         (cached (romacs-jabber-chat--cache-get next-msg))
-                         (heavy-miss (and (null cached) (romacs-jabber-worker-heavy-p next-msg)))
-                         (next-styled (cond
-                                       (cached cached)
-                                       (heavy-miss (or (gethash "body" next-msg) ""))
-                                       (t (romacs-jabber-look-style-body
-                                           (or (gethash "body" next-msg) "") t)))))
-                    (romacs-jabber-chat--apply-live-update
-                     buf next-msg next-styled nil (if heavy-miss 'skip t))))))))))))
+                           (when-let* (((eql (gethash id romacs-jabber-chat--style-gens) gen))
+                                       (cur (gethash id romacs-jabber-chat--msg-index))
+                                       ((equal (or (gethash "body" cur) "") orig-body)))
+                             (romacs-jabber-chat--apply-live-update buf cur styled gap-changed t)))))))
+            (romacs-jabber-chat--apply-live-update
+             buf msg (romacs-jabber-look-style-body (or (gethash "body" msg) "") t) gap-changed t)))))))
 
 (defun romacs-jabber-chat-handle-update (msg)
-  "Replace an existing message's buffer region in O(1), offloading heavy styling to a worker VM."
-  (when-let* ((buf (romacs-jabber-chat-find-buffer (gethash "account" msg)
-                                                   (gethash "peer" msg)))
-              (id (gethash "id" msg))
-              (entry (gethash id (buffer-local-value 'romacs-jabber-chat--entry-index buf))))
-    (let* ((old-msg (car (aref entry 0)))
-           (gap-changed (not (eq (not (romacs-jabber-chat--msg-has-block-p old-msg))
-                                 (not (romacs-jabber-chat--msg-has-block-p msg)))))
-           (gen (with-current-buffer buf
-                  (setcar (aref entry 0) msg)
-                  (puthash id msg romacs-jabber-chat--msg-index)
-                  (romacs-jabber-chat--bump-style-gen id))))
-      (if (romacs-jabber-worker-heavy-p msg)
-          (romacs-jabber-worker-style-one
-           msg (lambda (styled)
-                 (when (buffer-live-p buf)
-                   (with-current-buffer buf
-                     (when (eql (gethash id romacs-jabber-chat--style-gens) gen)
-                       (romacs-jabber-chat--apply-live-update buf msg styled gap-changed t))))))
-        (romacs-jabber-chat--apply-live-update
-         buf msg (romacs-jabber-look-style-body (or (gethash "body" msg) "") t) gap-changed t)))))
+  "Replace an existing message's buffer region in O(1)."
+  (let ((bufs (romacs-jabber-chat--target-buffers
+               (gethash "account" msg) (gethash "peer" msg) (gethash "thread_id" msg) (gethash "type" msg))))
+    (dolist (buf bufs)
+      (romacs-jabber-chat--deliver-update-to-buf buf msg))
+    (romacs-jabber-chat--stash-pending-event 'updated msg bufs)))
 
 (defun romacs-jabber-chat-handle-event (method params)
   "Route daemon push event METHOD with PARAMS to open chat buffers."
@@ -805,35 +918,41 @@ Caches STYLED in `romacs-jabber-chat--styled-cache' unless CACHE-P is explicitly
      (when-let* ((msg (gethash "message" params)))
        (romacs-jabber-chat-handle-update msg)))
     ("presence.changed"
-     (when-let* ((buf (romacs-jabber-chat-find-buffer (gethash "account" params)
-                                                      (gethash "bare_jid" params))))
+     (dolist (buf (romacs-jabber-chat--target-buffers
+                   (gethash "account" params) (gethash "bare_jid" params) nil "chat"))
        (with-current-buffer buf
          (setq romacs-jabber-chat--show (gethash "show" params)
                romacs-jabber-chat--status (gethash "status" params))
          (force-mode-line-update))))
     ("chatstate.changed"
-     (when-let* ((buf (romacs-jabber-chat-find-buffer (gethash "account" params)
-                                                      (gethash "peer" params))))
+     (dolist (buf (romacs-jabber-chat--target-buffers
+                   (gethash "account" params) (gethash "peer" params) (gethash "thread_id" params) (gethash "type" params)))
        (with-current-buffer buf
          (setq romacs-jabber-chat--typing
                (when (equal (gethash "state" params) "composing")
                  (or (gethash "nick" params) romacs-jabber-chat--title "peer")))
          (force-mode-line-update))))
+    ("rtt.updated"
+     (dolist (buf (romacs-jabber-chat--target-buffers
+                   (gethash "account" params) (gethash "peer" params) nil "chat"))
+       (with-current-buffer buf
+         (setq romacs-jabber-chat--rtt-text (gethash "text" params))
+         (force-mode-line-update))))
     ("muc.state"
-     (when-let* ((buf (romacs-jabber-chat-find-buffer (gethash "account" params)
-                                                      (gethash "room" params))))
+     (dolist (buf (romacs-jabber-chat--target-buffers
+                   (gethash "account" params) (gethash "room" params) nil "groupchat"))
        (with-current-buffer buf
          (setq romacs-jabber-chat--participants (gethash "participants" params)
                romacs-jabber-chat--subject (gethash "subject" params))
          (force-mode-line-update))))
     ("mam.progress"
-     (when-let* ((peer (gethash "peer" params))
-                 (buf (romacs-jabber-chat-find-buffer (gethash "account" params) peer)))
-       (with-current-buffer buf
-         (setq romacs-jabber-chat--mam-syncing (not (eq (gethash "done" params) t)))
-         (force-mode-line-update)
-         (when (eq (gethash "done" params) t)
-           (romacs-jabber-chat--load-initial buf t)))))))
+     (when-let* ((peer (gethash "peer" params)))
+       (dolist (buf (romacs-jabber-chat--target-buffers (gethash "account" params) peer))
+         (with-current-buffer buf
+           (setq romacs-jabber-chat--mam-syncing (not (eq (gethash "done" params) t)))
+           (force-mode-line-update)
+           (when (eq (gethash "done" params) t)
+             (romacs-jabber-chat--load-initial buf t))))))))
 
 ;;; Interactive commands
 
@@ -852,43 +971,48 @@ Caches STYLED in `romacs-jabber-chat--styled-cache' unless CACHE-P is explicitly
 (defun romacs-jabber-chat--wire-id (msg)
   "Return the XMPP target ID for MSG: `server_id' in MUC, `origin_id'/`stanza_id' in 1:1."
   (if (equal (or (gethash "type" msg) romacs-jabber-chat--type) "groupchat")
-      (or (gethash "server_id" msg)
-          (gethash "origin_id" msg)
-          (gethash "stanza_id" msg))
-    (or (gethash "origin_id" msg)
-        (gethash "stanza_id" msg)
-        (gethash "server_id" msg))))
+      (or (gethash "server_id" msg) (gethash "origin_id" msg) (gethash "stanza_id" msg))
+    (or (gethash "origin_id" msg) (gethash "stanza_id" msg) (gethash "server_id" msg))))
 
 (defun romacs-jabber-chat-send (buf text &optional context on-result)
-  "Send TEXT from BUF using CONTEXT (`:mode' send, reply, or edit).
-Optional ON-RESULT is called as (ON-RESULT RESULT ERR) when the RPC completes."
+  "Send TEXT from BUF using CONTEXT (`:mode' send, reply, or edit)."
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (pcase (plist-get context :mode)
-        ('edit
-         (romacs-jabber-rpc-request
-          "messages.correct"
-          (romacs-jabber-rpc-object
-           "account" romacs-jabber-chat--account
-           "peer" romacs-jabber-chat--peer
-           "type" romacs-jabber-chat--type
-           "replace_id" (plist-get context :id)
-           "reply_to_id" (or (plist-get context :reply-to-id) :omit)
-           "reply_to_jid" (or (plist-get context :reply-to-jid) :omit)
-           "body" text)
-          on-result))
-        (_
-         (romacs-jabber-rpc-request
-          "messages.send"
-          (romacs-jabber-rpc-object
-           "account" romacs-jabber-chat--account
-           "peer" romacs-jabber-chat--peer
-           "type" romacs-jabber-chat--type
-           "body" text
-           "reply_to_id" (or (plist-get context :id) :omit)
-           "reply_to_jid" (or (plist-get context :jid) :omit)
-           "oob_url" (or (plist-get context :oob-url) :omit))
-          on-result))))))
+      (let ((tid (or (plist-get context :thread-id) romacs-jabber-chat--thread-id))
+            (target-peer (if (and (equal romacs-jabber-chat--type "chat")
+                                  (not romacs-jabber-chat--is-muc-pm)
+                                  romacs-jabber-chat--wire-peer)
+                             romacs-jabber-chat--wire-peer
+                           romacs-jabber-chat--peer)))
+        (pcase (plist-get context :mode)
+          ('edit
+           (romacs-jabber-rpc-request
+            "messages.correct"
+            (romacs-jabber-rpc-object
+             "account" romacs-jabber-chat--account
+             "peer" target-peer
+             "type" romacs-jabber-chat--type
+             "is_muc_pm" (if romacs-jabber-chat--is-muc-pm t :omit)
+             "replace_id" (plist-get context :id)
+             "thread_id" (or tid :omit)
+             "reply_to_id" (or (plist-get context :reply-to-id) :omit)
+             "reply_to_jid" (or (plist-get context :reply-to-jid) :omit)
+             "body" text)
+            on-result))
+          (_
+           (romacs-jabber-rpc-request
+            "messages.send"
+            (romacs-jabber-rpc-object
+             "account" romacs-jabber-chat--account
+             "peer" target-peer
+             "type" romacs-jabber-chat--type
+             "is_muc_pm" (if romacs-jabber-chat--is-muc-pm t :omit)
+             "body" text
+             "thread_id" (or tid :omit)
+             "reply_to_id" (or (plist-get context :id) :omit)
+             "reply_to_jid" (or (plist-get context :jid) :omit)
+             "oob_url" (or (plist-get context :oob-url) :omit))
+            on-result)))))))
 
 (defun romacs-jabber-chat-compose ()
   "Open the floating glass composer to send a message."
@@ -907,8 +1031,7 @@ Optional ON-RESULT is called as (ON-RESULT RESULT ERR) when the RPC completes."
   (interactive "p" romacs-jabber-chat-mode)
   (romacs-jabber-composer-type
    (current-buffer)
-   (and (characterp last-command-event)
-        (make-string n last-command-event))
+   (and (characterp last-command-event) (make-string n last-command-event))
    (selected-window)))
 
 (defun romacs-jabber-chat-yank-to-composer (&optional arg)
@@ -929,337 +1052,7 @@ Optional ON-RESULT is called as (ON-RESULT RESULT ERR) when the RPC completes."
       (message "%s failed: %s" action (romacs-jabber-rpc-error-message err))
       (when on-error (funcall on-error)))))
 
-(defun romacs-jabber-chat-reply ()
-  "Reply to the message at point using XEP-0461."
-  (interactive nil romacs-jabber-chat-mode)
-  (let* ((msg (romacs-jabber-chat--message-at-point))
-         (tid (romacs-jabber-chat--wire-id msg))
-         (nick (gethash "sender_nick" msg))
-         (target-jid (if (equal romacs-jabber-chat--type "groupchat")
-                         (or (gethash "sender_jid" msg)
-                             (and (stringp nick) (not (string-empty-p nick))
-                                  (format "%s/%s" romacs-jabber-chat--peer nick))
-                             romacs-jabber-chat--peer)
-                       romacs-jabber-chat--peer))
-         (preview (format "%s: %s"
-                          (or nick (gethash "peer" msg))
-                          (romacs-jabber-look-plain-preview (gethash "body" msg)))))
-    (unless tid (user-error "Message has no XMPP ID to reply to"))
-    (romacs-jabber-composer-open
-     (current-buffer)
-     (list :mode 'reply :id tid :jid target-jid :preview preview))))
-
-(defun romacs-jabber-chat-edit ()
-  "Edit/correct your own message at point using XEP-0308."
-  (interactive nil romacs-jabber-chat-mode)
-  (let* ((msg (romacs-jabber-chat--message-at-point))
-         (tid (or (gethash "stanza_id" msg) (gethash "origin_id" msg))))
-    (unless (equal (gethash "direction" msg) "out")
-      (user-error "You can only edit your own messages"))
-    (unless tid (user-error "Message has no ID to correct"))
-    (let* ((editable (romacs-jabber-chat--strip-reply-fallback
-                      (or (gethash "body" msg) "")
-                      (gethash "reply_preview" msg)))
-           (ctx (list :mode 'edit
-                      :id tid
-                      :preview (romacs-jabber-look-plain-preview editable 60)
-                      :reply-to-id (gethash "reply_to_id" msg)
-                      :reply-to-jid (gethash "reply_to_jid" msg))))
-      (romacs-jabber-composer-open (current-buffer) ctx editable))))
-
-(defun romacs-jabber-chat-react ()
-  "React to the message at point with an emoji (XEP-0444)."
-  (interactive nil romacs-jabber-chat-mode)
-  (let* ((msg (romacs-jabber-chat--message-at-point))
-         (tid (romacs-jabber-chat--wire-id msg)))
-    (unless tid (user-error "Message has no XMPP ID"))
-    (let* ((clear-opt "Clear my reaction")
-           (pick (completing-read
-                  "React with emoji (empty cancels): "
-                  (list "👍" "❤️" "🔥" "😂" "👀" "🎉" "👎" clear-opt)
-                  nil nil)))
-      (unless (string-empty-p (string-trim pick))
-        (romacs-jabber-rpc-request
-         "messages.react"
-         (romacs-jabber-rpc-object
-          "account" romacs-jabber-chat--account
-          "peer" romacs-jabber-chat--peer
-          "type" romacs-jabber-chat--type
-          "target_id" tid
-          "emojis" (if (equal pick clear-opt) [] (vector (string-trim pick))))
-         (romacs-jabber-chat--rpc-callback "Reaction"))))))
-
-(defun romacs-jabber-chat-retract ()
-  "Retract (or moderate in MUC) the message at point."
-  (interactive nil romacs-jabber-chat-mode)
-  (let* ((msg (romacs-jabber-chat--message-at-point))
-         (tid (romacs-jabber-chat--wire-id msg)))
-    (unless tid (user-error "Message has no XMPP ID"))
-    (when (yes-or-no-p "Retract this message? ")
-      (let ((reason (when (and (equal romacs-jabber-chat--type "groupchat")
-                               (not (equal (gethash "direction" msg) "out")))
-                      (read-string "Moderation reason (optional): "))))
-        (romacs-jabber-rpc-request
-         "messages.retract"
-         (romacs-jabber-rpc-object
-          "account" romacs-jabber-chat--account
-          "peer" romacs-jabber-chat--peer
-          "type" romacs-jabber-chat--type
-          "target_id" tid
-          "reason" (if (and (stringp reason) (not (string-empty-p reason))) reason :omit))
-         (romacs-jabber-chat--rpc-callback "Retract"))))))
-
-(defun romacs-jabber-chat-upload (file)
-  "Upload FILE via XEP-0363 HTTP Upload and append its URL to the composer."
-  (interactive "fUpload file: " romacs-jabber-chat-mode)
-  (let ((buf (current-buffer)))
-    (message "Uploading %s…" (file-name-nondirectory file))
-    (romacs-jabber-rpc-request
-     "upload.file"
-     (romacs-jabber-rpc-object "account" romacs-jabber-chat--account "path" (expand-file-name file))
-     (lambda (res err)
-       (if err
-           (message "Upload failed: %s" (romacs-jabber-rpc-error-message err))
-         (when (buffer-live-p buf)
-           (romacs-jabber-composer-insert-url buf (gethash "get_url" res))))))))
-
-(defun romacs-jabber-chat-load-older ()
-  "Page older messages from SQLite (or sync MAM if none remain locally)."
-  (interactive nil romacs-jabber-chat-mode)
-  (let* ((buf (current-buffer))
-         (first-id (and romacs-jabber-chat--messages
-                        (gethash "id" (car romacs-jabber-chat--messages)))))
-    (if (and first-id romacs-jabber-chat--has-more)
-        (let ((gen romacs-jabber-chat--generation))
-          (romacs-jabber-rpc-request
-           "messages.list"
-           (romacs-jabber-rpc-object
-            "account" romacs-jabber-chat--account
-            "peer" romacs-jabber-chat--peer
-            "before_id" first-id
-            "limit" romacs-jabber-backlog-number)
-           (lambda (res err)
-             (cond
-              (err (message "Failed to load older messages: %s"
-                            (romacs-jabber-rpc-error-message err)))
-              ((and res (buffer-live-p buf)
-                    (= gen (buffer-local-value 'romacs-jabber-chat--generation buf)))
-               (let ((older (gethash "messages" res))
-                     (has-more (eq (gethash "has_more" res) t)))
-                 (romacs-jabber-worker-style-batch
-                  older
-                  (lambda (styled-older)
-                    (when (and (buffer-live-p buf)
-                               (= gen (buffer-local-value 'romacs-jabber-chat--generation buf)))
-                      (with-current-buffer buf
-                        (setq romacs-jabber-chat--has-more has-more)
-                        (romacs-jabber-chat--merge-styled-cache styled-older older)
-                        (romacs-jabber-chat--set-messages
-                         (romacs-jabber-chat--merge-loaded-messages
-                          older romacs-jabber-chat--messages)))
-                      (romacs-jabber-chat--render-all buf nil))))))))))
-      (romacs-jabber-chat-sync-mam))))
-
-(defun romacs-jabber-chat-sync-mam ()
-  "Trigger background XEP-0313 MAM archive sync for this conversation."
-  (interactive nil romacs-jabber-chat-mode)
-  (let ((buf (current-buffer)))
-    (setq romacs-jabber-chat--mam-syncing t)
-    (force-mode-line-update)
-    (romacs-jabber-rpc-request
-     "mam.sync"
-     (romacs-jabber-rpc-object
-      "account" romacs-jabber-chat--account
-      "peer" romacs-jabber-chat--peer
-      "max" 100)
-     (romacs-jabber-chat--rpc-callback
-      "Archive sync"
-      (lambda ()
-        (when (buffer-live-p buf)
-          (with-current-buffer buf
-            (setq romacs-jabber-chat--mam-syncing nil)
-            (force-mode-line-update))))))))
-
-(defun romacs-jabber-chat-search (query)
-  "Search messages in this conversation via SQLite FTS5."
-  (interactive "sSearch conversation: " romacs-jabber-chat-mode)
-  (require 'romacs-jabber-search)
-  (romacs-jabber-search query romacs-jabber-chat--account romacs-jabber-chat--peer))
-
-(defun romacs-jabber-chat-info ()
-  "Fetch and display vCard info for this peer."
-  (interactive nil romacs-jabber-chat-mode)
-  (let ((acc romacs-jabber-chat--account)
-        (peer romacs-jabber-chat--peer))
-    (romacs-jabber-rpc-request
-     "vcard.get" (romacs-jabber-rpc-object "account" acc "jid" peer)
-     (lambda (res err)
-       (if err
-           (message "Info for %s: %s" peer (romacs-jabber-rpc-error-message err))
-         (let ((vc (and (hash-table-p res) (gethash "vcard" res))))
-           (if (hash-table-p vc)
-               (message "%s · name: %s, nick: %s, email: %s"
-                        peer
-                        (or (gethash "full_name" vc) "-")
-                        (or (gethash "nickname" vc) "-")
-                        (or (gethash "email" vc) "-"))
-             (message "%s · no vCard available" peer))))))))
-
-(defun romacs-jabber-chat-next-message ()
-  "Move point to the next message in the transcript."
-  (interactive nil romacs-jabber-chat-mode)
-  (let* ((cur (get-text-property (point) 'romacs-jabber-msg-span))
-         (pos (next-single-property-change (point) 'romacs-jabber-msg-span)))
-    (while (and pos (or (null (get-text-property pos 'romacs-jabber-msg-span))
-                        (eql (get-text-property pos 'romacs-jabber-msg-span) cur)))
-      (setq pos (next-single-property-change pos 'romacs-jabber-msg-span)))
-    (when pos
-      (goto-char pos))))
-
-(defun romacs-jabber-chat-prev-message ()
-  "Move point to the start of the previous message in the transcript (O(1))."
-  (interactive nil romacs-jabber-chat-mode)
-  (let* ((cur-bounds (romacs-jabber-chat--span-bounds-near (point)))
-         (pos (if cur-bounds (cadr cur-bounds) (point))))
-    (while (and (> pos (point-min))
-                (null (get-text-property (1- pos) 'romacs-jabber-msg-span)))
-      (setq pos (or (previous-single-property-change pos 'romacs-jabber-msg-span)
-                    (point-min))))
-    (when (> pos (point-min))
-      (when-let* ((prev-bounds (romacs-jabber-chat--span-bounds-near (1- pos))))
-        (goto-char (cadr prev-bounds))))))
-
-;;; MUC commands
-
-(define-derived-mode romacs-jabber-members-mode romacs-list-mode "Jabber-Members"
-  "Read-only `romacs-list-mode' view of MUC room participants."
-  (setq-local cursor-type nil
-              romacs-list-line-function #'romacs-jabber-muc--format-participant
-              romacs-list-empty-function (lambda () (propertize "\n  No participants." 'face 'romacs-jabber-muted))))
-
-(defun romacs-jabber-muc--format-participant (row width)
-  "Render one participant ROW at WIDTH columns using `romacs-list-cells'."
-  (romacs-list-cells
-   (list (cons (lambda (_)
-                 (concat "  " (romacs-jabber-look-presence-dot (plist-get row :show))
-                         " " (propertize (plist-get row :nick) 'face 'bold)))
-               26)
-         (cons (lambda (_) (propertize (or (plist-get row :role) "") 'face 'romacs-jabber-muted)) 14)
-         (cons (lambda (_) (propertize (or (plist-get row :jid) "") 'face 'romacs-jabber-muted)) 'fill))
-   row width))
-
-(defun romacs-jabber-muc-show-participants ()
-  "Display the current room's participants in a native `romacs-list-mode' buffer."
-  (interactive nil romacs-jabber-chat-mode)
-  (romacs-jabber-chat--require-muc)
-  (let* ((room romacs-jabber-chat--peer)
-         (parts romacs-jabber-chat--participants)
-         (rows (mapcar (lambda (p)
-                         (list :id (or (gethash "nick" p) "?")
-                               :nick (or (gethash "nick" p) "?")
-                               :show (gethash "show" p)
-                               :role (gethash "role" p)
-                               :jid (gethash "jid" p)))
-                       parts))
-         (buf (get-buffer-create (format "*jabber-members:%s*" room))))
-    (with-current-buffer buf
-      (unless (derived-mode-p 'romacs-jabber-members-mode)
-        (romacs-jabber-members-mode))
-      (setq-local header-line-format
-                  (concat "  " (romacs-jabber-look-room-glyph t) " "
-                          (propertize room 'face 'bold)
-                          (propertize (format " · %d participants" (length rows)) 'face 'romacs-jabber-muted)))
-      (with-silent-modifications
-        (romacs-list-render buf rows)))
-    (pop-to-buffer buf)))
-
-(defun romacs-jabber-muc-set-subject ()
-  "Set this MUC room's topic."
-  (interactive nil romacs-jabber-chat-mode)
-  (romacs-jabber-chat--require-muc)
-  (let ((subject (read-string "Room topic: " romacs-jabber-chat--subject)))
-    (romacs-jabber-rpc-request
-     "muc.subject"
-     (romacs-jabber-rpc-object "account" romacs-jabber-chat--account
-                               "room" romacs-jabber-chat--peer
-                               "subject" subject)
-     (romacs-jabber-chat--rpc-callback "Set topic"))))
-
-(defun romacs-jabber-muc-invite ()
-  "Invite a JID into this MUC room."
-  (interactive nil romacs-jabber-chat-mode)
-  (romacs-jabber-chat--require-muc)
-  (let* ((jid (string-trim (read-string "Invite JID: ")))
-         (_ (when (string-empty-p jid) (user-error "JID required")))
-         (reason (read-string "Reason (optional): ")))
-    (romacs-jabber-rpc-request
-     "muc.invite"
-     (romacs-jabber-rpc-object "account" romacs-jabber-chat--account
-                               "room" romacs-jabber-chat--peer
-                               "jid" jid
-                               "reason" (if (string-empty-p reason) :omit reason))
-     (romacs-jabber-chat--rpc-callback "Invite"))))
-
-(defun romacs-jabber-muc-toggle-bookmark ()
-  "Bookmark this MUC room with autojoin enabled (XEP-0402)."
-  (interactive nil romacs-jabber-chat-mode)
-  (romacs-jabber-chat--require-muc)
-  (romacs-jabber-rpc-request
-   "bookmarks.set"
-   (romacs-jabber-rpc-object "account" romacs-jabber-chat--account
-                             "jid" romacs-jabber-chat--peer
-                             "name" romacs-jabber-chat--title
-                             "autojoin" t)
-   (lambda (_r err)
-     (message "%s" (if err (romacs-jabber-rpc-error-message err) "Room bookmarked")))))
-
-(defun romacs-jabber-muc-kick ()
-  "Kick a participant nick from this MUC room."
-  (interactive nil romacs-jabber-chat-mode)
-  (romacs-jabber-chat--require-muc)
-  (let* ((nick (completing-read "Kick nick: " (romacs-jabber-chat-participants (current-buffer))))
-         (_ (when (string-empty-p (string-trim nick)) (user-error "Nick required")))
-         (reason (read-string "Reason (optional): ")))
-    (romacs-jabber-rpc-request
-     "muc.kick"
-     (romacs-jabber-rpc-object "account" romacs-jabber-chat--account
-                               "room" romacs-jabber-chat--peer
-                               "nick" nick
-                               "reason" (if (string-empty-p reason) :omit reason))
-     (romacs-jabber-chat--rpc-callback "Kick"))))
-
-(defun romacs-jabber-muc-ban ()
-  "Ban a JID from this MUC room."
-  (interactive nil romacs-jabber-chat-mode)
-  (romacs-jabber-chat--require-muc)
-  (let* ((jid (string-trim (read-string "Ban JID: ")))
-         (_ (when (string-empty-p jid) (user-error "JID required")))
-         (reason (read-string "Reason (optional): ")))
-    (romacs-jabber-rpc-request
-     "muc.ban"
-     (romacs-jabber-rpc-object "account" romacs-jabber-chat--account
-                               "room" romacs-jabber-chat--peer
-                               "jid" jid
-                               "reason" (if (string-empty-p reason) :omit reason))
-     (romacs-jabber-chat--rpc-callback "Ban"))))
-
-(defun romacs-jabber-muc-leave ()
-  "Leave this MUC room and close its buffer once confirmed by the daemon."
-  (interactive nil romacs-jabber-chat-mode)
-  (romacs-jabber-chat--require-muc)
-  (when (yes-or-no-p (format "Leave room %s? " romacs-jabber-chat--peer))
-    (let ((buf (current-buffer)))
-      (romacs-jabber-rpc-request
-       "muc.leave"
-       (romacs-jabber-rpc-object "account" romacs-jabber-chat--account
-                                 "room" romacs-jabber-chat--peer)
-       (lambda (_res err)
-         (if err
-             (message "Leave room failed: %s" (romacs-jabber-rpc-error-message err))
-           (when (buffer-live-p buf)
-             (if-let* ((win (get-buffer-window buf t)))
-                 (with-selected-window win (quit-window t))
-               (kill-buffer buf)))))))))
+(require 'romacs-jabber-chat-commands)
 
 (provide 'romacs-jabber-chat)
 ;;; romacs-jabber-chat.el ends here

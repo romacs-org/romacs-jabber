@@ -85,16 +85,16 @@ SEED_EL = f""";;; Seed fixtures for romacs-jabber headless UI capture  -*- lexic
          (m2 (romacs-jabber-rpc-object
               "id" 2 "account" "me@example.org" "peer" "dev@conference.example.org"
               "type" "groupchat" "direction" "out" "sender_nick" "me"
-              "stanza_id" "s2" "body" "Yep! Moving XMPP to an Elixir/BEAM service over a Unix socket so the editor never stalls even when syncing long MUC archives with heavy XEP-0393 code blocks."
-              "timestamp" (- yday 120) "delivered_at" (- yday 119) "displayed_at" (- yday 115)
-              "reactions" (list (romacs-jabber-rpc-object "emoji" "🔥" "count" 3 "senders" '("bob" "alice" "emma")))))
+              "stanza_id" "s2" "body" "Yep! Moving XMPP to an Elixir/BEAM service over a Unix socket keeps the editor non-blocking."
+              "timestamp" (- yday 120) "delivered_at" (- yday 119) "displayed_at" (- yday 115)))
          (m3 (romacs-jabber-rpc-object
               "id" 3 "account" "me@example.org" "peer" "dev@conference.example.org"
               "type" "groupchat" "direction" "in" "sender_nick" "bob"
               "stanza_id" "s3"
-              "body" ">> me: Moving XMPP to an Elixir/BEAM service over a Unix socket so the editor never stalls.\\n> \\n> Does `XEP-0198` stream resumption survive editor restarts cleanly?\\nYes — BEAM outlives the editor process and replays unacked stanzas on reconnect without dropping a single message."
+              "body" ">> me: Moving XMPP to an Elixir/BEAM service over a Unix socket so the editor never stalls.\\n> Does `XEP-0198` stream resumption survive editor restarts cleanly?\\nYes — BEAM outlives the editor process and replays unacked stanzas on reconnect without dropping a single message."
               "timestamp" (- now 600)
-              "reactions" (list (romacs-jabber-rpc-object "emoji" "👍" "count" 1 "senders" '("me")))))
+              "reactions" (list (romacs-jabber-rpc-object "emoji" "🔥" "count" 3 "senders" '("bob" "alice" "emma"))
+                                (romacs-jabber-rpc-object "emoji" "👍" "count" 1 "senders" '("me")))))
          (m4 (romacs-jabber-rpc-object
               "id" 4 "account" "me@example.org" "peer" "dev@conference.example.org"
               "type" "groupchat" "direction" "out" "sender_nick" "me"
@@ -105,6 +105,7 @@ SEED_EL = f""";;; Seed fixtures for romacs-jabber headless UI capture  -*- lexic
               "id" 5 "account" "me@example.org" "peer" "dev@conference.example.org"
               "type" "groupchat" "direction" "out" "sender_nick" "me"
               "stanza_id" "s5" "body" "And zero DB lock stalls with SQLite WAL + FTS5."
+              "thread_id" "arch-review"
               "timestamp" (- now 420) "delivered_at" (- now 419)))
          (m6 (romacs-jabber-rpc-object
               "id" 6 "account" "me@example.org" "peer" "dev@conference.example.org"
@@ -112,8 +113,14 @@ SEED_EL = f""";;; Seed fixtures for romacs-jabber headless UI capture  -*- lexic
               "stanza_id" "s6" "reply_to_id" "s5"
               "reply_preview" (romacs-jabber-rpc-object "sender_nick" "me" "body" "And zero DB lock stalls with SQLite WAL + FTS5.")
               "body" "> And zero DB lock stalls with SQLite WAL + FTS5.\\nShip it! Check https://example.org/romacs-benchmarks/ for the full benchmarks."
+              "timestamp" (- now 120)))
+         (m7 (romacs-jabber-rpc-object
+              "id" 7 "account" "me@example.org" "peer" "dev@conference.example.org"
+              "type" "groupchat" "direction" "in" "sender_nick" "emma"
+              "stanza_id" "s7"
+              "body" "/me pours coffee and watches XEP-0198 replay cleanly"
               "timestamp" (- now 60)))
-         (msgs (list m1 m2 m3 m4 m5 m6))
+         (msgs (list m1 m2 m3 m4 m5 m6 m7))
          (buf (get-buffer-create "*jabber:#Romacs Dev*")))
     (with-current-buffer buf
       (unless (derived-mode-p 'romacs-jabber-chat-mode)
@@ -124,7 +131,7 @@ SEED_EL = f""";;; Seed fixtures for romacs-jabber headless UI capture  -*- lexic
             romacs-jabber-chat--title "Romacs Dev"
             romacs-jabber-chat--subject "Emacs, Elixir & Lisp machines"
             romacs-jabber-chat--participants (make-list 42 (romacs-jabber-rpc-object "nick" "member"))
-            romacs-jabber-chat--has-more t)
+            romacs-jabber-chat--has-more nil)
       (romacs-jabber-chat--set-messages msgs)
       (romacs-jabber-worker-style-batch
        msgs (lambda (styled) (romacs-jabber-chat--render-all buf styled t))))
@@ -159,7 +166,8 @@ SEED_EL = f""";;; Seed fixtures for romacs-jabber headless UI capture  -*- lexic
      (delete-other-windows)
      (switch-to-buffer rj-ui--chat)
      (with-current-buffer rj-ui--chat
-       (romacs-jabber-chat--goto-last-message (selected-window))))
+       (romacs-jabber-chat--goto-last-message (selected-window))
+       (set-window-start (selected-window) (point-min) t)))
     ('composer
      (delete-other-windows)
      (switch-to-buffer rj-ui--chat)
@@ -173,17 +181,17 @@ SEED_EL = f""";;; Seed fixtures for romacs-jabber headless UI capture  -*- lexic
        (romacs-jabber-composer-open
         rj-ui--chat
         '(:mode reply :id "s3" :jid "dev@conference.example.org"
-          :preview "bob: Yes — BEAM outlives the editor process and replays unacked stanzas")
+          :preview "bob: Yes — BEAM outlives the editor process and replays unacked stanzas on reconnect without dropping a single message.")
         "Yes — survives restarts seamlessly!")))
     ('composer-edit
-     (rj-ui--hide-composer)
      (with-current-buffer rj-ui--chat
        (when-let* ((pos (text-property-any (point-min) (point-max) 'romacs-jabber-msg-span 5)))
          (goto-char pos))
-       (romacs-jabber-composer-open
-        rj-ui--chat
-        '(:mode edit :id "s5" :preview "And zero DB lock stalls with SQLite WAL + FTS5.")
-        "And zero DB lock stalls with SQLite WAL + FTS5."))))
+       (let ((inhibit-message t))
+         (romacs-jabber-composer-open
+          rj-ui--chat
+          '(:mode edit :id "s5" :preview "And zero DB lock stalls with SQLite WAL + FTS5.")
+          "And zero DB lock stalls with SQLite WAL + FTS5.")))))
   state)
 """
 
@@ -227,12 +235,15 @@ def main() -> int:
         seed_path = Path(tf.name)
 
     try:
+        # Start on a theme different from themes[0] so every shot's first theme
+        # performs a real face transition and triggers a guaranteed repaint.
+        start_theme = "omarchy-gruvbox" if themes[0] != "omarchy-gruvbox" else "omarchy-nord"
         run_hl(
             headless, "start",
             "--id", args.id,
             "--owner", "romacs-jabber",
             "--size", args.size,
-            "--theme", themes[0],
+            "--theme", start_theme,
             "--host-fonts",
             "--init", str(seed_path),
             "--eval", "(rj-ui-init)",

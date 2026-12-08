@@ -105,39 +105,72 @@ defmodule RomacsJabber.SocketServer do
         client_loop(sock)
 
       {:event, method, params} ->
-        frame = Protocol.encode_event(method, params)
+        case encode_event_safe(method, params) do
+          {:ok, frame} ->
+            case :gen_tcp.send(sock, frame) do
+              :ok ->
+                client_loop(sock)
 
-        case :gen_tcp.send(sock, frame) do
-          :ok -> client_loop(sock)
-          {:error, _} -> :gen_tcp.close(sock)
+              {:error, reason} ->
+                Logger.warning("Socket send event #{method} failed: #{inspect(reason)}")
+                :gen_tcp.close(sock)
+            end
+
+          :error ->
+            client_loop(sock)
         end
 
       {:reply_frame, frame} ->
         case :gen_tcp.send(sock, frame) do
-          :ok -> client_loop(sock)
-          {:error, _} -> :gen_tcp.close(sock)
+          :ok ->
+            client_loop(sock)
+
+          {:error, reason} ->
+            Logger.warning("Socket send reply failed: #{inspect(reason)}")
+            :gen_tcp.close(sock)
         end
 
       {:tcp_closed, ^sock} ->
         :ok
 
-      {:tcp_error, ^sock, _reason} ->
+      {:tcp_error, ^sock, reason} ->
+        Logger.warning("Socket tcp_error: #{inspect(reason)}")
         :gen_tcp.close(sock)
     end
+  end
+
+  defp encode_event_safe(method, params) do
+    {:ok, Protocol.encode_event(method, params)}
+  rescue
+    e ->
+      Logger.error("Failed to encode event #{method}: #{Exception.message(e)} params=#{inspect(params, limit: 10)}")
+      :error
   end
 
   defp handle_line(_sock, ""), do: :ok
 
   defp handle_line(_sock, line) do
     client_pid = self()
+    client_seq = (Process.get(:rpc_frame_seq) || 0) + 1
+    Process.put(:rpc_frame_seq, client_seq)
 
     case Protocol.decode_request(line) do
       {:ok, %{id: id, method: method, params: params}} ->
         Task.Supervisor.start_child(RomacsJabber.TaskSupervisor, fn ->
           frame =
-            case RpcRouter.dispatch(method, params, client_pid) do
-              {:ok, res} -> Protocol.encode_result(id, res)
-              {:error, code, kind, msg} -> Protocol.encode_error(id, code, kind, msg)
+            try do
+              case RpcRouter.dispatch(method, params, client_pid, client_seq) do
+                {:ok, res} -> Protocol.encode_result(id, res)
+                {:error, code, kind, msg} -> Protocol.encode_error(id, code, kind, msg)
+              end
+            rescue
+              e ->
+                Logger.error("RPC #{method} raised: #{Exception.format(:error, e, __STACKTRACE__)}")
+                Protocol.encode_error(id, -32603, "internal_error", Exception.message(e))
+            catch
+              :exit, reason ->
+                Logger.error("RPC #{method} exited: #{inspect(reason)}")
+                Protocol.encode_error(id, -32603, "internal_error", "RPC exited: #{inspect(reason)}")
             end
 
           if not is_nil(id), do: send(client_pid, {:reply_frame, frame})

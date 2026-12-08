@@ -1,6 +1,6 @@
 defmodule RomacsJabber.XMPP.StanzaBuild do
   @moduledoc """
-  Pure builders for outgoing XMPP XML stanzas.
+  Pure builders for core outgoing XMPP XML stanzas.
   """
 
   alias RomacsJabber.XMPP.{NS, XML}
@@ -25,9 +25,7 @@ defmodule RomacsJabber.XMPP.StanzaBuild do
   end
 
   @spec session_iq(String.t()) :: XML.node_t()
-  def session_iq(id) do
-    iq("set", id, nil, [XML.elem("session", [{"xmlns", NS.session()}])])
-  end
+  def session_iq(id), do: iq("set", id, nil, [XML.elem("session", [{"xmlns", NS.session()}])])
 
   @spec sm_enable() :: XML.node_t()
   def sm_enable, do: XML.elem("enable", [{"xmlns", NS.sm()}, {"resume", "true"}])
@@ -64,12 +62,12 @@ defmodule RomacsJabber.XMPP.StanzaBuild do
     iq("set", id, nil, [XML.elem("query", [{"xmlns", NS.roster()}], [item])])
   end
 
-  @spec presence(String.t() | nil, String.t() | nil, integer() | nil, String.t() | nil) :: XML.node_t()
-  def presence(show \\ nil, status \\ nil, priority \\ nil, to \\ nil) do
+  @spec presence(String.t() | nil, String.t() | nil, integer() | nil, String.t() | nil, [XML.node_t()]) :: XML.node_t()
+  def presence(show \\ nil, status \\ nil, priority \\ nil, to \\ nil, extra_children \\ []) do
     show_elem = if show in ["chat", "away", "xa", "dnd"], do: XML.elem("show", [], [show])
     status_elem = if status && status != "", do: XML.elem("status", [], [status])
     prio_elem = if is_integer(priority), do: XML.elem("priority", [], [Integer.to_string(priority)])
-    XML.elem("presence", [{"to", to}], [show_elem, status_elem, prio_elem])
+    XML.elem("presence", [{"to", to}], [show_elem, status_elem, prio_elem | extra_children])
   end
 
   @spec presence_subscription(String.t(), String.t()) :: XML.node_t()
@@ -86,14 +84,37 @@ defmodule RomacsJabber.XMPP.StanzaBuild do
   @spec pong_iq(String.t(), String.t() | nil) :: XML.node_t()
   def pong_iq(id, to), do: iq("result", id, to, [])
 
+  @spec version_get(String.t(), String.t()) :: XML.node_t()
+  def version_get(id, to), do: iq("get", id, to, [XML.elem("query", [{"xmlns", NS.version()}])])
+
   @spec version_result(String.t(), String.t() | nil) :: XML.node_t()
   def version_result(id, to) do
-    q = XML.elem("query", [{"xmlns", NS.version()}], [
-      XML.elem("name", [], ["romacs-jabber"]),
-      XML.elem("version", [], ["0.1.0"]),
-      XML.elem("os", [], ["BEAM/Elixir"])
-    ])
+    q =
+      XML.elem("query", [{"xmlns", NS.version()}], [
+        XML.elem("name", [], ["romacs-jabber"]),
+        XML.elem("version", [], ["0.2.0"]),
+        XML.elem("os", [], ["BEAM/Elixir"])
+      ])
 
+    iq("result", id, to, [q])
+  end
+
+  @spec time_get(String.t(), String.t()) :: XML.node_t()
+  def time_get(id, to), do: iq("get", id, to, [XML.elem("time", [{"xmlns", NS.time()}])])
+
+  @spec time_result(String.t(), String.t() | nil) :: XML.node_t()
+  def time_result(id, to) do
+    utc = DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+    t = XML.elem("time", [{"xmlns", NS.time()}], [XML.elem("tzo", [], ["+00:00"]), XML.elem("utc", [], [utc])])
+    iq("result", id, to, [t])
+  end
+
+  @spec last_activity_get(String.t(), String.t()) :: XML.node_t()
+  def last_activity_get(id, to), do: iq("get", id, to, [XML.elem("query", [{"xmlns", NS.last_activity()}])])
+
+  @spec last_activity_result(String.t(), String.t() | nil, non_neg_integer()) :: XML.node_t()
+  def last_activity_result(id, to, seconds \\ 0) do
+    q = XML.elem("query", [{"xmlns", NS.last_activity()}, {"seconds", Integer.to_string(seconds)}])
     iq("result", id, to, [q])
   end
 
@@ -107,29 +128,13 @@ defmodule RomacsJabber.XMPP.StanzaBuild do
     iq("get", id, to, [XML.elem("query", [{"xmlns", NS.disco_items()}, {"node", node}])])
   end
 
-  @spec disco_info_result(String.t(), String.t() | nil) :: XML.node_t()
-  def disco_info_result(id, to) do
-    features = [
-      NS.disco_info(),
-      NS.ping(),
-      NS.version(),
-      NS.chatstates(),
-      NS.receipts(),
-      NS.chat_markers(),
-      NS.carbons(),
-      NS.lmc(),
-      NS.reactions(),
-      NS.retract(),
-      NS.reply(),
-      NS.oob(),
-      NS.bookmarks2() <> "+notify"
-    ]
-
+  @spec disco_info_result(String.t(), String.t() | nil, [String.t()], String.t() | nil) :: XML.node_t()
+  def disco_info_result(id, to, features, node \\ nil) do
     kids =
       [XML.elem("identity", [{"category", "client"}, {"type", "pc"}, {"name", "romacs-jabber"}])] ++
         Enum.map(features, &XML.elem("feature", [{"var", &1}]))
 
-    iq("result", id, to, [XML.elem("query", [{"xmlns", NS.disco_info()}], kids)])
+    iq("result", id, to, [XML.elem("query", [{"xmlns", NS.disco_info()}, {"node", node}], kids)])
   end
 
   @spec message(map()) :: XML.node_t()
@@ -139,15 +144,17 @@ defmodule RomacsJabber.XMPP.StanzaBuild do
 
     children =
       [
+        if(is_binary(opts[:subject]) and opts[:subject] != "", do: XML.elem("subject", [], [opts[:subject]])),
         XML.elem("body", [], [opts[:body]]),
         XML.elem("origin-id", [{"xmlns", NS.sid()}, {"id", id}]),
         if(type == "chat", do: XML.elem("request", [{"xmlns", NS.receipts()}])),
         if(opts[:markable] != false, do: XML.elem("markable", [{"xmlns", NS.chat_markers()}])),
-        XML.elem("active", [{"xmlns", NS.chatstates()}]),
-        build_thread(opts[:thread_id]),
+        if(opts[:chatstate] != false, do: XML.elem("active", [{"xmlns", NS.chatstates()}])),
+        build_thread(opts[:thread_id], opts[:thread_parent_id]),
         build_reply(opts[:reply_to_id], opts[:reply_to_jid]),
         build_replace(opts[:replace_id]),
-        build_oob(opts[:oob_url], opts[:oob_desc])
+        build_oob(opts[:oob_url], opts[:oob_desc]),
+        build_hint(opts[:hint])
       ]
 
     XML.elem("message", [{"to", opts[:to]}, {"type", type}, {"id", id}], children)
@@ -179,10 +186,12 @@ defmodule RomacsJabber.XMPP.StanzaBuild do
   @spec moderate_iq(String.t(), String.t(), String.t(), String.t() | nil) :: XML.node_t()
   def moderate_iq(id, room, stanza_id, reason \\ nil) do
     reason_elem = if reason && reason != "", do: XML.elem("reason", [], [reason])
-    mod = XML.elem("moderate", [{"xmlns", NS.moderate()}, {"id", stanza_id}], [
-      XML.elem("retract", [{"xmlns", NS.retract()}]),
-      reason_elem
-    ])
+
+    mod =
+      XML.elem("moderate", [{"xmlns", NS.moderate()}, {"id", stanza_id}], [
+        XML.elem("retract", [{"xmlns", NS.retract()}]),
+        reason_elem
+      ])
 
     iq("set", id, room, [mod])
   end
@@ -190,120 +199,48 @@ defmodule RomacsJabber.XMPP.StanzaBuild do
   @spec receipt_ack(String.t(), String.t()) :: XML.node_t()
   def receipt_ack(to, msg_id) do
     XML.elem("message", [{"to", to}, {"id", generate_id("rcpt")}], [
-      XML.elem("received", [{"xmlns", NS.receipts()}, {"id", msg_id}])
+      XML.elem("received", [{"xmlns", NS.receipts()}, {"id", msg_id}]),
+      XML.elem("no-store", [{"xmlns", NS.hints()}])
     ])
   end
 
   @spec displayed_marker(String.t(), String.t(), String.t()) :: XML.node_t()
   def displayed_marker(to, type, msg_id) do
     XML.elem("message", [{"to", to}, {"type", type}, {"id", generate_id("mark")}], [
-      XML.elem("displayed", [{"xmlns", NS.chat_markers()}, {"id", msg_id}])
+      XML.elem("displayed", [{"xmlns", NS.chat_markers()}, {"id", msg_id}]),
+      XML.elem("store", [{"xmlns", NS.hints()}])
     ])
   end
 
-  @spec chatstate(String.t(), String.t(), String.t()) :: XML.node_t()
-  def chatstate(to, type, state) when state in ["active", "composing", "paused", "inactive", "gone"] do
+  @spec chatstate(String.t(), String.t(), String.t(), String.t() | nil) :: XML.node_t()
+  def chatstate(to, type, state, thread_id \\ nil)
+      when state in ["active", "composing", "paused", "inactive", "gone"] do
     XML.elem("message", [{"to", to}, {"type", type}, {"id", generate_id("cs")}], [
       XML.elem(state, [{"xmlns", NS.chatstates()}]),
+      build_thread(thread_id, nil),
       XML.elem("no-store", [{"xmlns", NS.hints()}])
     ])
   end
 
-  @spec muc_join(String.t(), String.t(), String.t() | nil, non_neg_integer()) :: XML.node_t()
-  def muc_join(room, nick, password \\ nil, maxstanzas \\ 50) do
-    pass_elem = if password && password != "", do: XML.elem("password", [], [password])
-    hist = XML.elem("history", [{"maxstanzas", Integer.to_string(maxstanzas)}])
-    x = XML.elem("x", [{"xmlns", NS.muc()}], [pass_elem, hist])
-    XML.elem("presence", [{"to", "#{room}/#{nick}"}], [x])
-  end
+  @spec rtt_message(String.t(), String.t(), map()) :: XML.node_t()
+  def rtt_message(to, type, opts) do
+    attrs = [
+      {"xmlns", NS.rtt()},
+      {"seq", Integer.to_string(opts[:seq] || 0)},
+      {"event", opts[:event]}
+    ]
 
-  @spec muc_leave(String.t(), String.t(), String.t() | nil) :: XML.node_t()
-  def muc_leave(room, nick, reason \\ nil) do
-    status = if reason && reason != "", do: XML.elem("status", [], [reason])
-    XML.elem("presence", [{"to", "#{room}/#{nick}"}, {"type", "unavailable"}], [status])
-  end
+    actions =
+      Enum.map(opts[:actions] || [], fn
+        {:insert, pos, text} -> XML.elem("t", [{"p", if(pos, do: Integer.to_string(pos))}], [text])
+        {:erase, pos, n} -> XML.elem("e", [{"p", if(pos, do: Integer.to_string(pos))}, {"n", if(n, do: Integer.to_string(n))}])
+        {:wait, ms} -> XML.elem("w", [{"n", Integer.to_string(ms)}])
+      end)
 
-  @spec muc_subject(String.t(), String.t()) :: XML.node_t()
-  def muc_subject(room, subject) do
-    XML.elem("message", [{"to", room}, {"type", "groupchat"}, {"id", generate_id("subj")}], [
-      XML.elem("subject", [], [subject])
+    XML.elem("message", [{"to", to}, {"type", type}, {"id", generate_id("rtt")}], [
+      XML.elem("rtt", attrs, actions),
+      XML.elem("no-store", [{"xmlns", NS.hints()}])
     ])
-  end
-
-  @spec muc_invite(String.t(), String.t(), String.t() | nil) :: XML.node_t()
-  def muc_invite(room, invitee_jid, reason \\ nil) do
-    x = XML.elem("x", [{"xmlns", NS.direct_invite()}, {"jid", room}, {"reason", reason}])
-    XML.elem("message", [{"to", invitee_jid}, {"id", generate_id("inv")}], [x])
-  end
-
-  @spec muc_unlock_instant(String.t(), String.t()) :: XML.node_t()
-  def muc_unlock_instant(id, room) do
-    x = XML.elem("x", [{"xmlns", NS.xdata()}, {"type", "submit"}], [])
-    q = XML.elem("query", [{"xmlns", "http://jabber.org/protocol/muc#owner"}], [x])
-    iq("set", id, room, [q])
-  end
-
-  @spec muc_kick(String.t(), String.t(), String.t(), String.t() | nil) :: XML.node_t()
-  def muc_kick(id, room, nick, reason \\ nil) do
-    reason_elem = if reason && reason != "", do: XML.elem("reason", [], [reason])
-    item = XML.elem("item", [{"nick", nick}, {"role", "none"}], [reason_elem])
-    iq("set", id, room, [XML.elem("query", [{"xmlns", NS.muc_admin()}], [item])])
-  end
-
-  @spec muc_ban(String.t(), String.t(), String.t(), String.t() | nil) :: XML.node_t()
-  def muc_ban(id, room, jid, reason \\ nil) do
-    reason_elem = if reason && reason != "", do: XML.elem("reason", [], [reason])
-    item = XML.elem("item", [{"jid", jid}, {"affiliation", "outcast"}], [reason_elem])
-    iq("set", id, room, [XML.elem("query", [{"xmlns", NS.muc_admin()}], [item])])
-  end
-
-  @spec bookmarks2_get(String.t()) :: XML.node_t()
-  def bookmarks2_get(id) do
-    ps = XML.elem("pubsub", [{"xmlns", NS.pubsub()}], [
-      XML.elem("items", [{"node", NS.bookmarks2()}])
-    ])
-
-    iq("get", id, nil, [ps])
-  end
-
-  @spec bookmarks2_set(String.t(), map()) :: XML.node_t()
-  def bookmarks2_set(id, bm) do
-    autojoin = if bm[:autojoin], do: "true", else: "false"
-    nick_elem = if bm[:nick], do: XML.elem("nick", [], [bm[:nick]])
-    pass_elem = if bm[:password], do: XML.elem("password", [], [bm[:password]])
-
-    conf =
-      XML.elem("conference", [{"xmlns", NS.bookmarks2()}, {"name", bm[:name]}, {"autojoin", autojoin}], [
-        nick_elem,
-        pass_elem
-      ])
-
-    item = XML.elem("item", [{"id", bm[:jid]}], [conf])
-    pub = XML.elem("publish", [{"node", NS.bookmarks2()}], [item])
-    iq("set", id, nil, [XML.elem("pubsub", [{"xmlns", NS.pubsub()}], [pub])])
-  end
-
-  @spec bookmarks2_retract(String.t(), String.t()) :: XML.node_t()
-  def bookmarks2_retract(id, room_jid) do
-    ret = XML.elem("retract", [{"node", NS.bookmarks2()}, {"notify", "true"}], [
-      XML.elem("item", [{"id", room_jid}])
-    ])
-
-    iq("set", id, nil, [XML.elem("pubsub", [{"xmlns", NS.pubsub()}], [ret])])
-  end
-
-  @spec mam_query(String.t(), String.t(), map()) :: XML.node_t()
-  def mam_query(id, query_id, opts) do
-    fields =
-      [xdata_field("FORM_TYPE", NS.mam(), "hidden")] ++
-        maybe_field("with", opts[:with]) ++
-        maybe_field("start", opts[:start]) ++
-        maybe_field("end", opts[:end])
-
-    form = XML.elem("x", [{"xmlns", NS.xdata()}, {"type", "submit"}], fields)
-    rsm = build_rsm(opts[:max] || 50, opts[:before], opts[:after])
-    query = XML.elem("query", [{"xmlns", NS.mam()}, {"queryid", query_id}], [form, rsm])
-    iq("set", id, opts[:to], [query])
   end
 
   @spec http_upload_request(String.t(), String.t(), String.t(), non_neg_integer(), String.t()) :: XML.node_t()
@@ -319,22 +256,6 @@ defmodule RomacsJabber.XMPP.StanzaBuild do
     iq("get", id, service_jid, [req])
   end
 
-  @spec blocking_get(String.t()) :: XML.node_t()
-  def blocking_get(id), do: iq("get", id, nil, [XML.elem("blocklist", [{"xmlns", NS.blocking()}])])
-
-  @spec blocking_block(String.t(), String.t()) :: XML.node_t()
-  def blocking_block(id, jid) do
-    iq("set", id, nil, [XML.elem("block", [{"xmlns", NS.blocking()}], [XML.elem("item", [{"jid", jid}])])])
-  end
-
-  @spec blocking_unblock(String.t(), String.t()) :: XML.node_t()
-  def blocking_unblock(id, jid) do
-    iq("set", id, nil, [XML.elem("unblock", [{"xmlns", NS.blocking()}], [XML.elem("item", [{"jid", jid}])])])
-  end
-
-  @spec vcard_get(String.t(), String.t() | nil) :: XML.node_t()
-  def vcard_get(id, to), do: iq("get", id, to, [XML.elem("vCard", [{"xmlns", NS.vcard()}])])
-
   @spec csi(String.t()) :: XML.node_t()
   def csi("active"), do: XML.elem("active", [{"xmlns", NS.csi()}])
   def csi("inactive"), do: XML.elem("inactive", [{"xmlns", NS.csi()}])
@@ -345,9 +266,19 @@ defmodule RomacsJabber.XMPP.StanzaBuild do
     "#{prefix}-#{rand}"
   end
 
-  defp build_thread(nil), do: nil
-  defp build_thread(""), do: nil
-  defp build_thread(tid), do: XML.elem("thread", [], [tid])
+  defp build_thread(nil, _), do: nil
+  defp build_thread("", _), do: nil
+
+  defp build_thread(tid, parent_id) do
+    attrs =
+      if is_binary(parent_id) and parent_id != "" and parent_id != tid do
+        [{"parent", parent_id}]
+      else
+        []
+      end
+
+    XML.elem("thread", attrs, [tid])
+  end
 
   defp build_reply(nil, _), do: nil
   defp build_reply("", _), do: nil
@@ -365,25 +296,9 @@ defmodule RomacsJabber.XMPP.StanzaBuild do
     XML.elem("x", [{"xmlns", NS.oob()}], [XML.elem("url", [], [url]), desc_elem])
   end
 
-  defp xdata_field(var, value, type \\ nil) do
-    XML.elem("field", [{"var", var}, {"type", type}], [XML.elem("value", [], [value])])
+  defp build_hint(tag) when tag in ["store", "no-store", "no-copy", "no-permanent-store"] do
+    XML.elem(tag, [{"xmlns", NS.hints()}])
   end
 
-  defp maybe_field(_var, nil), do: []
-  defp maybe_field(_var, ""), do: []
-  defp maybe_field(var, val), do: [xdata_field(var, val)]
-
-  defp build_rsm(max, before_id, after_id) do
-    kids = [
-      XML.elem("max", [], [Integer.to_string(max)]),
-      case before_id do
-        :last -> XML.elem("before", [], [])
-        b when is_binary(b) -> XML.elem("before", [], [b])
-        _ -> nil
-      end,
-      if(is_binary(after_id), do: XML.elem("after", [], [after_id]))
-    ]
-
-    XML.elem("set", [{"xmlns", NS.rsm()}], kids)
-  end
+  defp build_hint(_), do: nil
 end

@@ -2,21 +2,16 @@
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; Author: Thanos Apollo <public@thanosapollo.org>
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "29.1") (keymap-popup "0.2"))
 ;; Keywords: comm, xmpp
 
 ;;; Commentary:
-;; `romacs-jabber' is an XMPP client whose protocol, TLS/SCRAM transport,
-;; Stream Management, MAM archive sync, HTTP Upload, and SQLite+FTS5 store
-;; live in a supervised Elixir/BEAM service (CONTRACT.md), while Romacs Lisp
-;; owns commands, keymaps, worker-VM styling, and native Romacs UI surfaces.
-;;
-;; Quick start:
-;;   (setq romacs-jabber-accounts
-;;         '(("alice@example.org" :password (lambda () (auth-source-pass-get 'secret "xmpp/example.org/alice")))))
-;;   (romacs-jabber-mode-line-mode 1)
-;;   M-x romacs-jabber
+;; `romacs-jabber' is an XMPP client whose protocol, TLS/SOCKS5/SCRAM transport,
+;; Stream Management, XEP extension pipeline, MAM archive sync, HTTP Upload,
+;; media/avatar cache, and SQLite+FTS5 store live in a supervised Elixir/BEAM
+;; service (CONTRACT.md), while Romacs Lisp owns commands, keymaps, worker-VM
+;; styling, and native Romacs UI surfaces.
 
 ;;; Code:
 
@@ -26,14 +21,21 @@
 (require 'romacs-jabber-rpc)
 (require 'romacs-jabber-look)
 (require 'romacs-jabber-worker)
+(require 'romacs-jabber-xdata)
+(require 'romacs-jabber-media)
+(require 'romacs-jabber-alerts)
+(require 'romacs-jabber-presence)
+(require 'romacs-jabber-info)
+(require 'romacs-jabber-bookmarks)
+(require 'romacs-jabber-threads)
 (require 'romacs-jabber-composer)
+(require 'romacs-jabber-chat-format)
+(require 'romacs-jabber-muc)
 (require 'romacs-jabber-chat)
 (require 'romacs-jabber-roster)
 (require 'romacs-jabber-search)
 (require 'romacs-jabber-console)
-
-(declare-function romacs-layer-notify "romacs-layer" (text &optional kind))
-(declare-function notifications-notify "notifications" (&rest params))
+(require 'romacs-jabber-uri)
 
 (defgroup romacs-jabber nil
   "Elixir-backed XMPP client for Romacs."
@@ -42,16 +44,6 @@
 
 (defcustom romacs-jabber-autostart nil
   "When non-nil, connect to the daemon and accounts after startup idle."
-  :type 'boolean
-  :group 'romacs-jabber)
-
-(defcustom romacs-jabber-notify-desktop t
-  "When non-nil, emit desktop notifications (category `jabber.message') on new messages."
-  :type 'boolean
-  :group 'romacs-jabber)
-
-(defcustom romacs-jabber-notify-toast t
-  "When non-nil, show Romacs glass toasts for incoming messages."
   :type 'boolean
   :group 'romacs-jabber)
 
@@ -86,16 +78,10 @@
 (defun romacs-jabber--update-mode-line ()
   "Recompute `romacs-jabber-mode-line-string' from live unread state."
   (setq romacs-jabber-mode-line-string
-        (cond
-         ((> romacs-jabber--unread-total 0)
-          (concat " "
-                  (propertize (format "XMPP:%d" romacs-jabber--unread-total)
-                              'face 'romacs-jabber-header-unread
-                              'help-echo "Unread XMPP messages")))
-         ((cl-some (lambda (a) (equal (gethash "state" a) "connected"))
-                   romacs-jabber--accounts-state)
-          (concat " " (propertize "XMPP" 'face 'romacs-jabber-muted)))
-         (t "")))
+        (romacs-jabber-alerts-format-mode-line
+         romacs-jabber--unread-total
+         romacs-jabber--unread-conversations
+         romacs-jabber--accounts-state))
   (force-mode-line-update t))
 
 ;;;###autoload
@@ -111,40 +97,6 @@
           (delete '("" romacs-jabber-mode-line-string) global-mode-string))
     (force-mode-line-update t)))
 
-;;; Notifications
-
-(defun romacs-jabber--notify-message (msg)
-  "Notify the user about incoming MSG unless its chat window is active."
-  (let* ((acc (gethash "account" msg))
-         (peer (gethash "peer" msg))
-         (dir (gethash "direction" msg))
-         (buf (romacs-jabber-chat-find-buffer acc peer))
-         (visible-focused (and buf (eq (window-buffer (selected-window)) buf))))
-    (when (and (equal dir "in") (not visible-focused))
-      (let* ((sender (or (gethash "sender_nick" msg) peer))
-             (body (truncate-string-to-width (or (gethash "body" msg) "") 100 nil nil "…"))
-             (summary (format "%s: %s" sender body)))
-        (when (and romacs-jabber-notify-toast (fboundp 'romacs-layer-notify))
-          (romacs-layer-notify summary))
-        (when (and romacs-jabber-notify-desktop (not noninteractive))
-          (cond
-           ((executable-find "notify-send")
-            (ignore-errors
-              (make-process :name "romacs-jabber-notify"
-                            :command (list "notify-send" "-a" "romacs-jabber"
-                                           "-c" "jabber.message"
-                                           sender body)
-                            :connection-type 'pipe :noquery t
-                            :buffer nil :sentinel #'ignore)))
-           ((and (featurep 'dbusbind)
-                 (require 'notifications nil t)
-                 (fboundp 'notifications-notify))
-            (ignore-errors
-              (notifications-notify
-               :title sender :body body
-               :category "jabber.message"
-               :app-name "romacs-jabber")))))))))
-
 ;;; Central event router
 
 (defun romacs-jabber--on-event (method params)
@@ -153,9 +105,11 @@
   (pcase method
     ("xml.stanza"
      (romacs-jabber-console--append params))
+    ("avatar.updated"
+     (romacs-jabber-media-handle-avatar-event params))
     ("message.received"
      (when-let* ((msg (gethash "message" params)))
-       (romacs-jabber--notify-message msg))
+       (romacs-jabber-alerts-dispatch-message msg))
      (romacs-jabber-roster-schedule-refresh))
     ("unread.changed"
      (setq romacs-jabber--unread-total (or (gethash "total" params) 0)
@@ -170,14 +124,16 @@
           (setq romacs-jabber--accounts-state (gethash "accounts" res))
           (romacs-jabber--update-mode-line))))
      (romacs-jabber-roster-schedule-refresh))
-    ((or "roster.updated" "presence.changed" "muc.state" "bookmarks.updated" "subscription.request")
+    ("presence.changed"
+     (romacs-jabber-alerts-dispatch-presence params)
+     (romacs-jabber-roster-schedule-refresh))
+    ((or "roster.updated" "muc.state" "bookmarks.updated" "subscription.request" "blocking.updated")
      (romacs-jabber-roster-schedule-refresh))
     ("muc.invite"
-     (let ((from (gethash "from" params))
-           (room (gethash "room" params)))
-       (if (fboundp 'romacs-layer-notify)
-           (romacs-layer-notify (format "%s invited you to %s" from room))
-         (message "%s invited you to %s" from room))))))
+     (romacs-jabber-alerts-dispatch-info 'muc-invite
+                                          (format "%s invited you to %s"
+                                                  (gethash "from" params) (gethash "room" params)))
+     (romacs-jabber-muc-handle-invite params))))
 
 (add-hook 'romacs-jabber-event-functions #'romacs-jabber--on-event)
 
@@ -270,9 +226,15 @@
     (romacs-jabber-rpc-request
      "muc.join"
      (romacs-jabber-rpc-object
-      "account" acc
-      "room" room
+      "account" acc "room" room
       "nick" (if (and nick (not (string-empty-p nick))) nick :omit)))
+    (when romacs-jabber-bookmarks-auto-add
+      (romacs-jabber-rpc-request
+       "bookmarks.set"
+       (romacs-jabber-rpc-object
+        "account" acc "jid" room
+        "nick" (if (and nick (not (string-empty-p nick))) nick :omit)
+        "autojoin" t)))
     (romacs-jabber-chat-open acc room "groupchat")))
 
 ;;;###autoload
@@ -281,11 +243,21 @@
   (interactive
    (list (completing-read "Presence: " '("online" "chat" "away" "xa" "dnd") nil t)
          (read-string "Status message (optional): ")))
+  (romacs-jabber-presence--send show status))
+
+;;;###autoload
+(defun romacs-jabber-import-history (db-path &optional account)
+  "Import message history from an `emacs-jabber' SQLite DB-PATH."
+  (interactive "femacs-jabber SQLite DB: ")
   (romacs-jabber-rpc-request
-   "presence.set"
-   (romacs-jabber-rpc-object
-    "show" show
-    "status" (if (and status (not (string-empty-p status))) status :omit))))
+   "history.import"
+   (romacs-jabber-rpc-object "path" (expand-file-name db-path) "account" (or account :omit))
+   (lambda (res err)
+     (if err
+         (message "History import failed: %s" (romacs-jabber-rpc-error-message err))
+       (message "Imported %d messages (%d duplicates skipped)"
+                (or (gethash "inserted" res) 0)
+                (or (gethash "skipped" res) 0))))))
 
 (defun romacs-jabber--roster-title (account peer)
   "Look up friendly display title for ACCOUNT and PEER from cached roster data, if any."
@@ -294,12 +266,10 @@
               (data (buffer-local-value 'romacs-jabber-roster--data buf))
               ((hash-table-p data)))
     (or (cl-loop for r in (gethash "rooms" data)
-                 when (and (equal (gethash "account" r) account)
-                           (equal (gethash "jid" r) peer))
+                 when (and (equal (gethash "account" r) account) (equal (gethash "jid" r) peer))
                  return (gethash "name" r))
         (cl-loop for c in (gethash "contacts" data)
-                 when (and (equal (gethash "account" c) account)
-                           (equal (gethash "jid" c) peer))
+                 when (and (equal (gethash "account" c) account) (equal (gethash "jid" c) peer))
                  return (gethash "name" c)))))
 
 (defun romacs-jabber--conv-key-less-p (a1 p1 a2 p2)
@@ -312,9 +282,7 @@
         (and (equal na1 na2) (string-lessp np1 np2)))))
 
 (defun romacs-jabber--step-unread (delta)
-  "Jump to the next (DELTA > 0) or previous (DELTA < 0) unread conversation.
-Uses stable (account . peer) ordering so stepping stays relative to the current
-chat even after opening it marks it read and removes it from the unread list."
+  "Jump to the next (DELTA > 0) or previous (DELTA < 0) unread conversation."
   (let* ((convs (sort (copy-sequence romacs-jabber--unread-conversations)
                       (lambda (x y)
                         (romacs-jabber--conv-key-less-p
@@ -344,8 +312,10 @@ chat even after opening it marks it read and removes it from the unread list."
              (acc (gethash "account" pick))
              (peer (gethash "peer" pick))
              (type (or (gethash "type" pick) "chat"))
-             (title (or (gethash "name" pick) (romacs-jabber--roster-title acc peer))))
-        (romacs-jabber-chat-open acc peer type title)))))
+             (title (or (gethash "name" pick) (romacs-jabber--roster-title acc peer)))
+             (is-pm (or (eq (gethash "is_muc_pm" pick) t)
+                        (and (equal type "chat") (stringp peer) (string-match-p "/" peer)))))
+        (romacs-jabber-chat-open acc peer type title nil nil is-pm)))))
 
 ;;;###autoload
 (defun romacs-jabber-next-unread ()
@@ -359,6 +329,26 @@ chat even after opening it marks it read and removes it from the unread list."
   (interactive)
   (romacs-jabber--step-unread -1))
 
+;;;###autoload
+(defun romacs-jabber-activity-switch-to ()
+  "Switch to any unread conversation via completion."
+  (interactive)
+  (if (null romacs-jabber--unread-conversations)
+      (message "No unread XMPP messages")
+    (let* ((choices (mapcar (lambda (c)
+                              (cons (format "%s (%d) [%s]"
+                                            (gethash "peer" c) (or (gethash "count" c) 0) (gethash "account" c))
+                                    c))
+                            romacs-jabber--unread-conversations))
+           (pick (completing-read "Switch to unread chat: " (mapcar #'car choices) nil t))
+           (c (cdr (assoc pick choices)))
+           (acc (gethash "account" c))
+           (peer (gethash "peer" c))
+           (type (or (gethash "type" c) "chat"))
+           (is-pm (or (eq (gethash "is_muc_pm" c) t)
+                      (and (equal type "chat") (stringp peer) (string-match-p "/" peer)))))
+      (romacs-jabber-chat-open acc peer type (romacs-jabber--roster-title acc peer) nil nil is-pm))))
+
 ;;; Global keymap & popup
 
 (defvar-keymap romacs-jabber-global-map
@@ -369,8 +359,13 @@ chat even after opening it marks it read and removes it from the unread list."
   "C-j" #'romacs-jabber-chat-with
   "C-m" #'romacs-jabber-join-muc
   "C-l" #'romacs-jabber-next-unread
+  "C-a" #'romacs-jabber-activity-switch-to
   "C-p" #'romacs-jabber-set-presence
   "C-s" #'romacs-jabber-search
+  "C-b" #'romacs-jabber-bookmarks
+  "C-i" #'romacs-jabber-get-info
+  "C-v" #'romacs-jabber-vcard-edit
+  "C-u" #'romacs-jabber-handle-uri
   "?" #'romacs-jabber-global-menu
   "h" #'romacs-jabber-global-menu)
 
@@ -381,8 +376,13 @@ chat even after opening it marks it read and removes it from the unread list."
   romacs-jabber-chat-with "Chat with"
   romacs-jabber-join-muc "Join MUC"
   romacs-jabber-next-unread "Next unread"
+  romacs-jabber-activity-switch-to "Pick unread"
   romacs-jabber-set-presence "Set presence"
-  romacs-jabber-search "Search messages")
+  romacs-jabber-search "Search messages"
+  romacs-jabber-bookmarks "Bookmarks"
+  romacs-jabber-get-info "Inspect JID"
+  romacs-jabber-vcard-edit "Edit vCard"
+  romacs-jabber-handle-uri "Open xmpp: URI")
 
 ;;;###autoload
 (defun romacs-jabber-global-menu ()

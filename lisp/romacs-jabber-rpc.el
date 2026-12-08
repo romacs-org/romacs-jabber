@@ -30,7 +30,19 @@
   "Configured XMPP accounts list.
 Each entry is either a JID string or (JID . PLIST/ALIST) supporting
 `:password' (string or 0-arg function), `:resource', `:server', `:port',
-`:connection-type', and `:auto-connect'.")
+`:connection-type', `:auto-connect', `:proxy' (plist/alist with `:type',
+`:host', `:port', optional `:username'/`:password'), `:verify-tls', and
+`:connect-timeout'.")
+
+(defcustom romacs-jabber-invalid-certificate-servers nil
+  "List of server domains allowed to connect with unverified TLS certificates."
+  :type '(repeat string)
+  :group 'romacs-jabber)
+
+(defcustom romacs-jabber-connection-timeout 15000
+  "Default TCP/TLS connection timeout in milliseconds."
+  :type 'natnum
+  :group 'romacs-jabber)
 
 (defvar romacs-jabber-default-resource "romacs"
   "Default XMPP resource name when an account does not specify one.")
@@ -158,10 +170,31 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
          ((stringp secret) secret)
          (t "")))))))
 
+(defun romacs-jabber-rpc--proxy-wire (proxy)
+  "Encode account PROXY plist/alist into a JSON object, or `:omit'.
+Any non-nil PROXY is forwarded verbatim to the daemon so malformed proxy
+settings fail loudly rather than silently falling back to direct TCP."
+  (cond
+   ((null proxy) :omit)
+   ((listp proxy)
+    (let ((type (or (romacs-jabber-rpc--opt-get proxy :type) 'socks5))
+          (host (romacs-jabber-rpc--opt-get proxy :host))
+          (port (romacs-jabber-rpc--opt-get proxy :port))
+          (user (romacs-jabber-rpc--opt-get proxy :username))
+          (pass (romacs-jabber-rpc--opt-get proxy :password)))
+      (romacs-jabber-rpc-object
+       "type" (if (symbolp type) (symbol-name type) type)
+       "host" (or host :omit)
+       "port" (or port :omit)
+       "username" (or user :omit)
+       "password" (or pass :omit))))
+   (t (romacs-jabber-rpc-object "invalid" t))))
+
 (defun romacs-jabber-rpc--account-wire (entry)
   "Convert one `romacs-jabber-accounts' ENTRY to a daemon configure hash table."
   (let* ((jid (if (stringp entry) entry (car entry)))
          (spec (if (stringp entry) nil (cdr entry)))
+         (domain (cadr (split-string jid "@")))
          (pw (romacs-jabber-rpc--resolve-password jid spec))
          (res (or (romacs-jabber-rpc--opt-get spec :resource)
                   romacs-jabber-default-resource))
@@ -169,7 +202,16 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
                   (romacs-jabber-rpc--opt-get spec :network-server)))
          (port (romacs-jabber-rpc--opt-get spec :port))
          (ctype (romacs-jabber-rpc--opt-get spec :connection-type))
-         (auto (romacs-jabber-rpc--opt-get spec :auto-connect)))
+         (auto (romacs-jabber-rpc--opt-get spec :auto-connect))
+         (proxy (romacs-jabber-rpc--opt-get spec :proxy))
+         (v-opt (romacs-jabber-rpc--opt-get spec :verify-tls))
+         (verify (cond
+                  ((eq v-opt :false) :false)
+                  ((and (plist-member spec :verify-tls) (null v-opt)) :false)
+                  ((member (or srv domain) romacs-jabber-invalid-certificate-servers) :false)
+                  (t t)))
+         (timeout (or (romacs-jabber-rpc--opt-get spec :connect-timeout)
+                      romacs-jabber-connection-timeout)))
     (romacs-jabber-rpc-object
      "jid" jid
      "password" (or pw "")
@@ -177,7 +219,10 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
      "server" (or srv :omit)
      "port" (or port :omit)
      "connection_type" (if ctype (symbol-name ctype) :omit)
-     "auto_connect" (if auto t :false))))
+     "auto_connect" (if auto t :false)
+     "proxy" (romacs-jabber-rpc--proxy-wire proxy)
+     "verify_tls" verify
+     "connect_timeout" timeout)))
 
 (defun romacs-jabber-rpc-configure-params ()
   "Build the `accounts.configure' JSON params from `romacs-jabber-accounts'."
@@ -199,8 +244,8 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
     (when (functionp cb)
       (ignore-errors (funcall cb nil err)))))
 
-(defun romacs-jabber-rpc--teardown (conn)
-  "Close CONN's socket, cancel retries, and fail pending callbacks."
+(defun romacs-jabber-rpc--teardown (conn &optional err)
+  "Close CONN's socket, cancel retries, and fail pending callbacks with ERR."
   (when-let* ((timer (romacs-jabber-rpc--conn-retry-timer conn)))
     (cancel-timer timer)
     (setf (romacs-jabber-rpc--conn-retry-timer conn) nil))
@@ -215,7 +260,7 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
       (delete-process (romacs-jabber-rpc--conn-process conn))))
     (romacs-jabber-rpc--fail-callbacks
      (append pending queued)
-     (romacs-jabber-rpc--error "disconnected" "Jabber daemon disconnected"))))
+     (or err (romacs-jabber-rpc--error "disconnected" "Jabber daemon disconnected")))))
 
 (defun romacs-jabber-rpc-close ()
   "Explicitly close the daemon socket without scheduling auto-reconnect."
@@ -293,6 +338,12 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
    ((stringp err) err)
    (t (format "%s" err))))
 
+(defun romacs-jabber-rpc-error-kind (err)
+  "Return the daemon error kind string from RPC error ERR, or nil."
+  (when (hash-table-p err)
+    (let ((data (gethash "data" err)))
+      (and (hash-table-p data) (gethash "kind" data)))))
+
 (defun romacs-jabber-rpc-connect ()
   "Ensure a non-blocking connection to the `romacs-jabber' daemon is active."
   (if (and romacs-jabber-rpc--conn
@@ -343,24 +394,40 @@ Each entry is either a JID string or (JID . PLIST/ALIST) supporting
       (push (list method params callback) (romacs-jabber-rpc--conn-queued conn))
       nil)))
 
+(defun romacs-jabber-rpc--flush-queued (conn reconnected)
+  "Mark CONN ready, flush all queued RPC requests, and run reconnect hooks."
+  (setf (romacs-jabber-rpc--conn-ready conn) t)
+  (let ((queued (nreverse (romacs-jabber-rpc--conn-queued conn))))
+    (setf (romacs-jabber-rpc--conn-queued conn) nil)
+    (dolist (req queued)
+      (romacs-jabber-rpc--dispatch conn (nth 0 req) (nth 1 req) (nth 2 req))))
+  (when reconnected
+    (run-hooks 'romacs-jabber-reconnect-functions)))
+
 (defun romacs-jabber-rpc--handle-hello (conn msg)
   "Complete handshake on CONN from HELLO message MSG and flush queued requests."
   (let ((reconnected romacs-jabber-rpc--was-connected))
     (setf (romacs-jabber-rpc--conn-hello conn) msg
           (romacs-jabber-rpc--conn-db-path conn) (gethash "db" msg)
-          (romacs-jabber-rpc--conn-epoch conn) (gethash "epoch" msg)
-          (romacs-jabber-rpc--conn-ready conn) t)
-    (setq romacs-jabber-rpc--was-connected t
-          romacs-jabber-rpc--reconnect-delay 0.5)
-    (when romacs-jabber-accounts
-      (romacs-jabber-rpc--dispatch conn "accounts.configure"
-                                   (romacs-jabber-rpc-configure-params) nil))
-    (let ((queued (nreverse (romacs-jabber-rpc--conn-queued conn))))
-      (setf (romacs-jabber-rpc--conn-queued conn) nil)
-      (dolist (req queued)
-        (romacs-jabber-rpc--dispatch conn (nth 0 req) (nth 1 req) (nth 2 req))))
-    (when reconnected
-      (run-hooks 'romacs-jabber-reconnect-functions))))
+          (romacs-jabber-rpc--conn-epoch conn) (gethash "epoch" msg))
+    ;; Gate queued requests on `accounts.configure' completion so cold-start
+    ;; calls never race ahead of account supervisor startup.
+    (if romacs-jabber-accounts
+        (romacs-jabber-rpc--dispatch
+         conn "accounts.configure" (romacs-jabber-rpc-configure-params)
+         (lambda (_res err)
+           (if err
+               (progn
+                 (message "romacs-jabber configure failed: %s" (romacs-jabber-rpc-error-message err))
+                 (when (eq conn romacs-jabber-rpc--conn)
+                   (setq romacs-jabber-rpc--conn nil))
+                 (romacs-jabber-rpc--teardown conn err))
+             (setq romacs-jabber-rpc--was-connected t
+                   romacs-jabber-rpc--reconnect-delay 0.5)
+             (romacs-jabber-rpc--flush-queued conn reconnected))))
+      (setq romacs-jabber-rpc--was-connected t
+            romacs-jabber-rpc--reconnect-delay 0.5)
+      (romacs-jabber-rpc--flush-queued conn reconnected))))
 
 (defun romacs-jabber-rpc--receive (conn msg)
   "Route parsed JSON hash table MSG received on CONN."

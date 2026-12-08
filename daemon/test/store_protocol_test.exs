@@ -13,8 +13,8 @@ defmodule RomacsJabber.StoreProtocolTest do
   end
 
   test "Store handles insert, dedup, edit, reactions, retract, receipts, unread, and FTS5 search" do
-    acc = "alice@test.local"
-    peer = "bob@test.local"
+    acc = "alice@example.org"
+    peer = "bob@example.org"
 
     {:inserted, m1} =
       Store.insert_message(
@@ -81,10 +81,10 @@ defmodule RomacsJabber.StoreProtocolTest do
   end
 
   test "Store unread_summary includes conversation type and sorts stably by account, peer" do
-    acc = "u-sort@test.local"
-    dm = "dm@test.local"
-    room_no_mention = "alpha@muc.test.local"
-    room_mention = "zeta@muc.test.local"
+    acc = "u-sort@example.org"
+    dm = "dm@example.org"
+    room_no_mention = "alpha@conference.example.org"
+    room_mention = "zeta@conference.example.org"
 
     for i <- 1..3 do
       {:inserted, _} =

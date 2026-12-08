@@ -1,7 +1,7 @@
 defmodule RomacsJabber.Services.HttpUpload do
   @moduledoc """
   XEP-0363 HTTP File Upload service: requests a slot over XMPP and uploads
-  the local file over HTTPS PUT in a supervised task.
+  the local file over HTTPS PUT.
   """
 
   alias RomacsJabber.Account.Session
@@ -36,7 +36,7 @@ defmodule RomacsJabber.Services.HttpUpload do
     with {:ok, stat} <- File.stat(expanded),
          {:ok, body} <- File.read(expanded),
          snap <- Session.snapshot(account),
-         service when is_binary(service) <- snap.upload_service || {:error, :no_upload_service},
+         service when is_binary(service) <- snap.discovery.upload_service || {:error, :no_upload_service},
          ctype <- content_type || guess_mime(expanded),
          filename <- Path.basename(expanded),
          id <- StanzaBuild.generate_id("up"),
@@ -49,22 +49,17 @@ defmodule RomacsJabber.Services.HttpUpload do
   end
 
   defp do_put(url, body, content_type, extra_headers) do
-    headers =
-      Enum.map(extra_headers, fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)
+    headers = Enum.map(extra_headers, fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)
 
-    http_opts = [
-      timeout: 60_000,
-      connect_timeout: 15_000,
-      ssl: [
-        verify: :verify_peer,
-        cacerts: :public_key.cacerts_get(),
-        depth: 4,
-        customize_hostname_check: [
-          match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
-        ]
-      ]
+    # Always verify TLS independently for HTTPS upload hosts (XEP-0363 security).
+    ssl_opts = [
+      verify: :verify_peer,
+      cacerts: :public_key.cacerts_get(),
+      depth: 4,
+      customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
     ]
 
+    http_opts = [timeout: 60_000, connect_timeout: 15_000, autoredirect: false, ssl: ssl_opts]
     req = {String.to_charlist(url), headers, String.to_charlist(content_type), body}
 
     case :httpc.request(:put, req, http_opts, body_format: :binary) do

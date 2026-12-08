@@ -22,7 +22,7 @@
       (should (eq (get-text-property (1+ p-ital) 'face styled) 'romacs-jabber-style-italic))
       (should (equal (get-text-property p-strk 'display styled) ""))
       (should (eq (get-text-property (1+ p-strk) 'face styled) 'romacs-jabber-style-strike))
-      (should (equal (get-text-property p-code 'display styled) ""))
+      (should (equal (get-text-property p-code 'display styled) '(space :width 0.45)))
       (should (eq (get-text-property (1+ p-code) 'face styled) 'romacs-jabber-style-code)))
     (should (eq (get-text-property (string-match "> quoted" styled) 'face styled)
                 'romacs-jabber-style-quote)))
@@ -96,7 +96,7 @@
          (c3 (romacs-jabber-rpc-object
               "account" "me@ex" "jid" "carol@ex" "name" "Carol" "show" "online" "unread" 0 "mentions" 0))
          (r1 (romacs-jabber-rpc-object
-              "account" "me@ex" "jid" "dev@muc.ex" "name" "Dev" "joined" t "unread" 0 "mentions" 0 "participant_count" 5))
+              "account" "me@ex" "jid" "dev@conference.example.org" "name" "Dev" "joined" t "unread" 0 "mentions" 0 "participant_count" 5))
          (data (romacs-jabber-rpc-object
                 "accounts" nil "contacts" (list c1 c2 c3) "rooms" (list r1) "pending_subscriptions" nil)))
     (with-temp-buffer
@@ -371,7 +371,7 @@
   (let* ((c1 (romacs-jabber-rpc-object
               "account" "me@ex" "jid" "alice@ex" "name" "Alice" "show" "online" "unread" 1 "mentions" 0))
          (r1 (romacs-jabber-rpc-object
-              "account" "me@ex" "jid" "dev@muc.ex" "name" "Dev" "joined" t "unread" 0 "mentions" 0))
+              "account" "me@ex" "jid" "dev@conference.example.org" "name" "Dev" "joined" t "unread" 0 "mentions" 0))
          (c2 (romacs-jabber-rpc-object
               "account" "me@ex" "jid" "bob@ex" "name" "Bob" "show" "online" "unread" 0 "mentions" 0))
          (data (romacs-jabber-rpc-object
@@ -383,11 +383,11 @@
       (should-not (buffer-modified-p))
       (should (equal (plist-get (romacs-list-row) :jid) "alice@ex"))
       (romacs-jabber-roster-next 1)
-      (should (equal (plist-get (romacs-list-row) :jid) "dev@muc.ex"))
+      (should (equal (plist-get (romacs-list-row) :jid) "dev@conference.example.org"))
       (romacs-jabber-roster-next 1)
       (should (equal (plist-get (romacs-list-row) :jid) "bob@ex"))
       (romacs-jabber-roster-previous 1)
-      (should (equal (plist-get (romacs-list-row) :jid) "dev@muc.ex")))))
+      (should (equal (plist-get (romacs-list-row) :jid) "dev@conference.example.org")))))
 
 (ert-deftest romacs-jabber-chat-navigation-ordering-and-unique-buffers ()
   "Chat M-n/M-p moves point between messages, async live code preserves order, and same-title rooms isolate."
@@ -406,19 +406,19 @@
         (when (buffer-live-p b2) (kill-buffer b2)))))
   ;; 2. Reserve-on-arrival ordering + chat n/p focus rail + cached span id.
   (let ((pending-cb nil)
-        (key (cons "me@ex" "room@muc.ex"))
+        (key (cons "me@ex" "room@conference.example.org"))
         (m1 (romacs-jabber-rpc-object
-             "id" 10 "account" "me@ex" "peer" "room@muc.ex" "type" "groupchat"
+             "id" 10 "account" "me@ex" "peer" "room@conference.example.org" "type" "groupchat"
              "direction" "in" "sender_nick" "bob" "body" "```elixir\ndef ok, do: :ok\n```"
              "timestamp" 1796625100))
         (m2 (romacs-jabber-rpc-object
-             "id" 11 "account" "me@ex" "peer" "room@muc.ex" "type" "groupchat"
+             "id" 11 "account" "me@ex" "peer" "room@conference.example.org" "type" "groupchat"
              "direction" "in" "sender_nick" "alice" "body" "fast follow-up"
              "timestamp" 1796625110)))
     (with-temp-buffer
       (romacs-jabber-chat-mode)
       (setq romacs-jabber-chat--account "me@ex"
-            romacs-jabber-chat--peer "room@muc.ex"
+            romacs-jabber-chat--peer "room@conference.example.org"
             romacs-jabber-chat--type "groupchat")
       (puthash key (current-buffer) romacs-jabber-chat--buffers)
       (unwind-protect
@@ -601,20 +601,20 @@
 (ert-deftest romacs-jabber-prev-and-next-unread-step-relative-to-current ()
   "Unread navigation steps stably relative to current chat even after it is marked read."
   (let* ((opened nil)
-         ;; Unread list has a@ex and dev@muc.ex; current chat c@ex was already marked read & removed!
+         ;; Unread list has a@ex and dev@conference.example.org; current chat c@ex was already marked read & removed!
          (romacs-jabber--unread-conversations
-          (list (romacs-jabber-rpc-object "account" "me@ex" "peer" "dev@muc.ex" "type" "groupchat" "name" "Dev")
+          (list (romacs-jabber-rpc-object "account" "me@ex" "peer" "dev@conference.example.org" "type" "groupchat" "name" "Dev")
                 (romacs-jabber-rpc-object "account" "me@ex" "peer" "a@ex" "type" "chat" "name" "Alice"))))
     (with-temp-buffer
       (romacs-jabber-chat-mode)
       (setq romacs-jabber-chat--account "me@ex"
             romacs-jabber-chat--peer "c@ex")
       (cl-letf (((symbol-function 'romacs-jabber-chat-open)
-                 (lambda (_acc peer type title) (push (list peer type title) opened))))
+                 (lambda (_acc peer type title &rest _more) (push (list peer type title) opened))))
         (romacs-jabber-next-unread)
         (romacs-jabber-prev-unread)
         (should (equal (nreverse opened)
-                       '(("dev@muc.ex" "groupchat" "Dev")
+                       '(("dev@conference.example.org" "groupchat" "Dev")
                          ("a@ex" "chat" "Alice"))))))
     ;; Case-insensitive and nil/empty normalized ordering.
     (should (romacs-jabber--conv-key-less-p nil "a@ex" "" "b@ex"))
@@ -635,27 +635,27 @@
 
 (ert-deftest romacs-jabber-prev-message-grouped-and-no-point-steal ()
   "`p' steps through adjacent grouped messages 3 -> 2 -> 1 and incoming messages never steal point."
-  (let* ((key (cons "me@ex" "room@muc.ex"))
+  (let* ((key (cons "me@ex" "room@conference.example.org"))
          (m1 (romacs-jabber-rpc-object
-              "id" 1 "account" "me@ex" "peer" "room@muc.ex" "type" "groupchat"
+              "id" 1 "account" "me@ex" "peer" "room@conference.example.org" "type" "groupchat"
               "direction" "in" "sender_nick" "alice" "body" "one"
               "timestamp" 1796626000))
          (m2 (romacs-jabber-rpc-object
-              "id" 2 "account" "me@ex" "peer" "room@muc.ex" "type" "groupchat"
+              "id" 2 "account" "me@ex" "peer" "room@conference.example.org" "type" "groupchat"
               "direction" "in" "sender_nick" "bob" "body" "two"
               "timestamp" 1796626010))
          (m3 (romacs-jabber-rpc-object
-              "id" 3 "account" "me@ex" "peer" "room@muc.ex" "type" "groupchat"
+              "id" 3 "account" "me@ex" "peer" "room@conference.example.org" "type" "groupchat"
               "direction" "in" "sender_nick" "bob" "body" "three grouped"
               "timestamp" 1796626020))
          (m4 (romacs-jabber-rpc-object
-              "id" 4 "account" "me@ex" "peer" "room@muc.ex" "type" "groupchat"
+              "id" 4 "account" "me@ex" "peer" "room@conference.example.org" "type" "groupchat"
               "direction" "in" "sender_nick" "carol" "body" "four incoming"
               "timestamp" 1796626030)))
     (with-temp-buffer
       (romacs-jabber-chat-mode)
       (setq romacs-jabber-chat--account "me@ex"
-            romacs-jabber-chat--peer "room@muc.ex"
+            romacs-jabber-chat--peer "room@conference.example.org"
             romacs-jabber-chat--type "groupchat")
       (romacs-jabber-chat--set-messages (list m1 m2 m3))
       (romacs-jabber-chat--render-all (current-buffer) (make-hash-table :test #'eql) t)
@@ -747,6 +747,735 @@
   (should (eq (lookup-key romacs-jabber-roster-mode-map (kbd "/")) #'romacs-jabber-roster-filter))
   (should (eq (lookup-key romacs-jabber-roster-mode-map (kbd "C-c C-o")) #'romacs-jabber-roster-menu))
   (should (eq (lookup-key romacs-jabber-global-map (kbd "C-r")) #'romacs-jabber)))
+
+(ert-deftest romacs-jabber-account-proxy-and-tls-wire ()
+  "Account expansion preserves SOCKS5 `:proxy' and `:verify-tls' options."
+  (let* ((romacs-jabber-accounts
+          '(("alice@example.org"
+             :password "pw"
+             :proxy (:type socks5 :host "127.0.0.1" :port 9050)
+             :verify-tls nil)))
+         (params (romacs-jabber-rpc-configure-params))
+         (acc (aref (gethash "accounts" params) 0))
+         (proxy (gethash "proxy" acc)))
+    (should (hash-table-p proxy))
+    (should (equal (gethash "type" proxy) "socks5"))
+    (should (equal (gethash "host" proxy) "127.0.0.1"))
+    (should (eql (gethash "port" proxy) 9050))
+    (should (eq (gethash "verify_tls" acc) :false))))
+
+(ert-deftest romacs-jabber-xdata-form-roundtrip ()
+  "XEP-0004 form editor renders fields, toggles boolean, and collects submit payload."
+  (let* ((f1 (romacs-jabber-rpc-object
+              "var" "FORM_TYPE" "type" "hidden" "values" '("http://jabber.org/protocol/muc#roomconfig")))
+         (f2 (romacs-jabber-rpc-object
+              "var" "public" "type" "boolean" "label" "Public room" "values" '("0") "required" :false))
+         (f3 (romacs-jabber-rpc-object
+              "var" "title" "type" "text-single" "label" "Title" "values" '("Dev") "required" t))
+         (form (romacs-jabber-rpc-object "title" "Config" "instructions" '("Edit") "fields" (list f1 f2 f3)))
+         (captured nil)
+         (buf (save-window-excursion
+                (romacs-jabber-xdata-open "*test-xdata*" form
+                                          (lambda (fields action) (setq captured (list fields action)))))))
+    (unwind-protect
+        (with-current-buffer buf
+          (should (derived-mode-p 'romacs-jabber-xdata-form-mode))
+          (should (string-match-p "Public room" (buffer-string)))
+          (romacs-jabber-xdata-edit-field)
+          (romacs-jabber-xdata-submit)
+          (should (equal (cadr captured) "complete"))
+          (let* ((vec (car captured))
+                 (pub (cl-find-if (lambda (f) (equal (gethash "var" f) "public")) (append vec nil))))
+            (should (equal (aref (gethash "values" pub) 0) "1"))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest romacs-jabber-uri-parsing ()
+  "RFC 5122 `xmpp:' URI parser handles join, command, message, and bare chat."
+  (let ((join (romacs-jabber-uri-parse "xmpp:dev@conference.example.org?join"))
+        (cmd (romacs-jabber-uri-parse "xmpp:example.org?command;node=ping%20me"))
+        (bare (romacs-jabber-uri-parse "xmpp:alice@example.org")))
+    (should (equal (plist-get join :jid) "dev@conference.example.org"))
+    (should (equal (plist-get join :method) "join"))
+    (should (equal (plist-get cmd :method) "command"))
+    (should (equal (cdr (assoc "node" (plist-get cmd :args))) "ping me"))
+    (should (equal (plist-get bare :jid) "alice@example.org"))
+    (should (null (plist-get bare :method)))
+    (should-error (romacs-jabber-uri-parse "xmpp://auth@example.org/alice"))))
+
+(ert-deftest romacs-jabber-chat-me-action-encryption-and-reply-jump ()
+  "Chat formatting renders XEP-0245 /me, XEP-0380 encryption badge, thread tag, and reply jump."
+  (with-temp-buffer
+    (romacs-jabber-chat-mode)
+    (let* ((m1 (romacs-jabber-rpc-object
+                "id" 10 "account" "me@example.org" "peer" "alice@example.org"
+                "type" "chat" "direction" "in" "sender_nick" "alice"
+                "stanza_id" "orig-10" "body" "/me waves hello"
+                "timestamp" 1700000100))
+           (m2 (romacs-jabber-rpc-object
+                "id" 11 "account" "me@example.org" "peer" "alice@example.org"
+                "type" "chat" "direction" "in" "sender_nick" "alice"
+                "stanza_id" "orig-11" "body" "encrypted fallback"
+                "encryption" "OMEMO" "thread_id" "thr-42"
+                "reply_to_id" "orig-10"
+                "reply_preview" (romacs-jabber-rpc-object "id" 10 "sender_nick" "alice" "body" "/me waves hello")
+                "timestamp" 1700000120)))
+      (romacs-jabber-chat--set-messages (list m1 m2))
+      (romacs-jabber-chat--render-all (current-buffer) nil t)
+      (let ((txt (buffer-string)))
+        (should (string-match-p "\\* alice waves hello" txt))
+        (should (string-match-p "\\[OMEMO\\]" txt))
+        (should (string-match-p "thr-42" txt)))
+      (should (eql (romacs-jabber-chat--msg-id-at-point) 11))
+      (romacs-jabber-chat-goto-reply-target)
+      (should (eql (romacs-jabber-chat--msg-id-at-point) 10)))))
+
+(ert-deftest romacs-jabber-composer-sent-history-and-autoaway-pure ()
+  "Composer recalls sent history with M-p/M-n preserving unsent draft, and autoaway transitions cleanly."
+  (with-temp-buffer
+    (romacs-jabber-composer-mode)
+    (setq romacs-jabber-composer--history '("second" "first"))
+    (insert "draft in progress")
+    (romacs-jabber-composer-history-prev)
+    (should (equal (buffer-string) "second"))
+    (romacs-jabber-composer-history-prev)
+    (should (equal (buffer-string) "first"))
+    (romacs-jabber-composer-history-next)
+    (should (equal (buffer-string) "second"))
+    (romacs-jabber-composer-history-next)
+    (should (equal (buffer-string) "draft in progress")))
+  (let ((romacs-jabber-autoaway-timeout 5)
+        (romacs-jabber-autoaway-xa-timeout 15))
+    (should (null (romacs-jabber-presence--desired-state 60)))
+    (should (eq (romacs-jabber-presence--desired-state 360) 'away))
+    (should (eq (romacs-jabber-presence--desired-state 1000) 'xa))))
+
+(ert-deftest romacs-jabber-alerts-mode-line-and-media-urls ()
+  "Mode-line supports compact and detailed activity formats; media URL extractor deduplicates."
+  (let* ((conv (romacs-jabber-rpc-object "peer" "dev@conference.example.org" "type" "groupchat" "count" 2))
+         (romacs-jabber-mode-line-compact t))
+    (should (string-match-p "XMPP:2" (romacs-jabber-alerts-format-mode-line 2 (list conv) nil)))
+    (setq romacs-jabber-mode-line-compact nil)
+    (should (string-match-p "#dev(2)" (romacs-jabber-alerts-format-mode-line 2 (list conv) nil))))
+  (let* ((msg (romacs-jabber-rpc-object
+               "body" "Look https://example.org/pic.png and https://example.org/doc."
+               "oob" (list (romacs-jabber-rpc-object "url" "https://example.org/pic.png"))))
+         (urls (romacs-jabber-media-extract-urls msg)))
+    (should (equal urls '("https://example.org/pic.png" "https://example.org/doc")))
+    (should (romacs-jabber-media-image-url-p "https://example.org/pic.png"))
+    (should-not (romacs-jabber-media-image-url-p "https://example.org/doc"))
+    (should-not romacs-jabber-chat-display-images)
+    (should-not romacs-jabber-chat-display-link-previews)))
+
+(ert-deftest romacs-jabber-out-of-order-live-insert-and-edit-point-retention ()
+  "Out-of-order live arrivals sort chronologically and in-place edits preserve point."
+  (let* ((buf (generate-new-buffer " *rj-order-test*"))
+         (m-new (romacs-jabber-rpc-object
+                 "id" 20 "account" "me@example.org" "peer" "bob@example.org"
+                 "type" "chat" "direction" "in" "sender_nick" "bob"
+                 "body" "newer message" "timestamp" 1700001000))
+         (m-old (romacs-jabber-rpc-object
+                 "id" 21 "account" "me@example.org" "peer" "bob@example.org"
+                 "type" "chat" "direction" "in" "sender_nick" "bob"
+                 "body" "older arrival" "timestamp" 1700000500)))
+    (unwind-protect
+        (with-current-buffer buf
+          (romacs-jabber-chat-mode)
+          (setq romacs-jabber-chat--account "me@example.org"
+                romacs-jabber-chat--peer "bob@example.org")
+          (romacs-jabber-chat--insert-live-message buf m-new "newer message" t)
+          (romacs-jabber-chat--insert-live-message buf m-old "older arrival" t)
+          (should (equal (mapcar (lambda (m) (gethash "id" m)) romacs-jabber-chat--messages)
+                         '(21 20)))
+          (let ((pos (text-property-any (point-min) (point-max) 'romacs-jabber-msg-id 20)))
+            (goto-char (+ pos 5))
+            (let ((edited (copy-hash-table m-new)))
+              (puthash "body" "newer message edited" edited)
+              (puthash "edited" t edited)
+              (romacs-jabber-chat--apply-live-update buf edited "newer message edited" nil t)
+              (should (eql (get-text-property (point) 'romacs-jabber-msg-id) 20)))))
+      (kill-buffer buf))))
+
+(ert-deftest romacs-jabber-standalone-compose-preserves-failed-recipients ()
+  "Standalone compose keeps draft and failed recipients when any RPC fails."
+  (let* ((buf (generate-new-buffer " *rj-compose-fail*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (romacs-jabber-compose-mode)
+          (setq romacs-jabber-compose--account "me@example.org"
+                romacs-jabber-compose--recipients '("ok@example.org" "fail@example.org"))
+          (insert "Important announcement")
+          (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                     (lambda (_m params cb)
+                       (if (equal (gethash "peer" params) "fail@example.org")
+                           (funcall cb nil "not_connected")
+                         (funcall cb (romacs-jabber-rpc-object "ok" t) nil)))))
+            (romacs-jabber-compose-send))
+          (should (buffer-live-p buf))
+          (should (equal romacs-jabber-compose--recipients '("fail@example.org")))
+          (should (string-match-p "Important announcement" (buffer-string))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest romacs-jabber-xdata-action-enforcement ()
+  "XEP-0004 form editor uses server default-action and rejects unoffered actions."
+  (let* ((submitted nil)
+         (form (romacs-jabber-rpc-object "title" "Step 1" "fields" nil))
+         (buf (romacs-jabber-xdata-open
+               " *rj-xdata-act*" form
+               (lambda (_fields action) (setq submitted action))
+               nil '("next") nil "next")))
+    (unwind-protect
+        (with-current-buffer buf
+          (should-error (romacs-jabber-xdata-prev-stage) :type 'user-error)
+          (romacs-jabber-xdata-submit)
+          (should (equal submitted "next")))
+      (kill-buffer buf)))
+  ;; Single-stage form (actions nil) rejects next/prev navigation.
+  (let* ((form (romacs-jabber-rpc-object "title" "Single" "fields" nil))
+         (buf (romacs-jabber-xdata-open " *rj-xdata-single*" form (lambda (_f _a) nil))))
+    (unwind-protect
+        (with-current-buffer buf
+          (should-error (romacs-jabber-xdata-next-stage) :type 'user-error)
+          (should-error (romacs-jabber-xdata-prev-stage) :type 'user-error))
+      (kill-buffer buf))))
+
+(ert-deftest romacs-jabber-standalone-compose-preserves-concurrent-edits ()
+  "Standalone compose keeps the buffer alive if user edited text while send was in flight."
+  (let* ((buf (generate-new-buffer " *rj-compose-edit*"))
+         (cb nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (romacs-jabber-compose-mode)
+          (setq romacs-jabber-compose--account "me@example.org"
+                romacs-jabber-compose--recipients '("alice@example.org"))
+          (insert "First draft")
+          (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                     (lambda (_m _p fn) (setq cb fn))))
+            (romacs-jabber-compose-send))
+          (insert "\nSecond thought")
+          (funcall cb (romacs-jabber-rpc-object "ok" t) nil)
+          (should (buffer-live-p buf))
+          (should (string-match-p "Second thought" (buffer-string))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest romacs-jabber-media-generation-and-dedup ()
+  "Media overlay attachment deduplicates by (msg-id, url) and reconciles on edit."
+  (let ((buf (generate-new-buffer " *rj-media-gen*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (romacs-jabber-chat-mode)
+          (let ((inhibit-read-only t))
+            (insert (propertize "msg body\n" 'romacs-jabber-msg-span 7 'romacs-jabber-msg-id 7)))
+          (romacs-jabber-media--attach-overlay buf 7 "https://example.org/a" "preview\n")
+          (romacs-jabber-media--attach-overlay buf 7 "https://example.org/a" "preview\n")
+          (should (= (length (cl-remove-if-not (lambda (ov) (overlay-get ov 'romacs-jabber-media))
+                                               (overlays-in (point-min) (point-max))))
+                     1))
+          ;; Editing out the URL removes its obsolete overlay
+          (romacs-jabber-media-reconcile-message
+           buf (romacs-jabber-rpc-object "id" 7 "body" "no links now"))
+          (should (= (length (cl-remove-if-not (lambda (ov) (overlay-get ov 'romacs-jabber-media))
+                                               (overlays-in (point-min) (point-max))))
+                     0)))
+      (kill-buffer buf))))
+
+(ert-deftest romacs-jabber-composer-history-does-not-leak-across-modes ()
+  "Switching from send to reply after M-p resolves send history without leaking draft into reply."
+  (let ((comp (generate-new-buffer " *rj-hist-leak*")))
+    (unwind-protect
+        (with-current-buffer comp
+          (romacs-jabber-composer-mode)
+          (setq romacs-jabber-composer--context '(:mode send)
+                romacs-jabber-composer--history '("old sent"))
+          (insert "my send draft")
+          (romacs-jabber-composer-history-prev)
+          (should (equal (buffer-string) "old sent"))
+          (romacs-jabber-composer--apply-open-state comp '(:mode reply :id "m1" :preview "bob: hi"))
+          (should (equal romacs-jabber-composer--stashed-draft "my send draft"))
+          (should (null romacs-jabber-composer--history-index))
+          (should (null romacs-jabber-composer--history-draft))
+          (romacs-jabber-composer-history-next)
+          (should (equal (buffer-string) ""))
+          ;; Editing recalled text before switching preserves BOTH edited text (stash) AND original draft (kill-ring)
+          (setq romacs-jabber-composer--context '(:mode send)
+                romacs-jabber-composer--stashed-draft nil
+                kill-ring nil)
+          (let ((inhibit-modification-hooks t)) (erase-buffer) (insert "orig send draft"))
+          (romacs-jabber-composer-history-prev)
+          (insert " + edited")
+          (romacs-jabber-composer--apply-open-state comp '(:mode reply :id "m2" :preview "bob: yo"))
+          (should (equal romacs-jabber-composer--stashed-draft "old sent + edited"))
+          (should (equal (car kill-ring) "orig send draft")))
+      (kill-buffer comp))))
+
+(ert-deftest romacs-jabber-full-jid-dm-routes-bare-events-and-keeps-wire-target ()
+  "Opening a normal 1:1 full JID registers under bare peer for live events while sending to wire JID."
+  (let ((sent-peer nil)
+        (buf nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                   (lambda (method params &optional cb)
+                     (pcase method
+                       ("messages.list"
+                        (when cb
+                          (funcall cb (romacs-jabber-rpc-object
+                                       "messages" nil "has_more" :false
+                                       "peer" "alice@example.org" "is_muc_pm" :false)
+                                   nil)))
+                       ("messages.send"
+                        (setq sent-peer (gethash "peer" params))))))
+                  ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+          (setq buf (romacs-jabber-chat-open "me@example.org" "alice@example.org/phone" "chat"))
+          (should (eq (romacs-jabber-chat-find-buffer "me@example.org" "alice@example.org") buf))
+          (romacs-jabber-chat-send buf "ping" '(:mode send))
+          (should (equal sent-peer "alice@example.org/phone"))
+          (romacs-jabber-chat-handle-message
+           (romacs-jabber-rpc-object
+            "id" 99 "account" "me@example.org" "peer" "alice@example.org"
+            "type" "chat" "direction" "in" "sender_nick" "alice"
+            "body" "bare event arrives" "timestamp" 1700009000))
+          (with-current-buffer buf
+            (should (string-match-p "bare event arrives" (buffer-string)))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest romacs-jabber-rpc-failed-configure-tears-down-connection ()
+  "Failed accounts.configure during hello tears down conn so subsequent requests retry cleanly."
+  (let* ((conn (romacs-jabber-rpc--conn-make))
+         (romacs-jabber-rpc--conn conn)
+         (romacs-jabber-accounts '(("me@example.org" :password "test")))
+         (queued-err nil))
+    (setf (romacs-jabber-rpc--conn-queued conn)
+          (list (list "roster.list" nil (lambda (_r e) (setq queued-err e)))))
+    (cl-letf (((symbol-function 'romacs-jabber-rpc--dispatch)
+               (lambda (_c method _p cb)
+                 (when (equal method "accounts.configure")
+                   (funcall cb nil (romacs-jabber-rpc--error "invalid_proxy" "bad proxy"))))))
+      (romacs-jabber-rpc--handle-hello conn (romacs-jabber-rpc-object "hello" "romacs-jabber"))
+      (should queued-err)
+      (should (null romacs-jabber-rpc--conn)))))
+
+(ert-deftest romacs-jabber-sent-persist-failed-never-restores-or-retries ()
+  "A `sent_persist_failed' RPC error must not restore composer text or leave recipient on retry list."
+  (let ((chat (generate-new-buffer " *rj-persist-chat*"))
+        (comp (generate-new-buffer " *rj-persist-comp*"))
+        (compose (generate-new-buffer " *rj-persist-compose*"))
+        (persist-err (romacs-jabber-rpc--error "sent_persist_failed" "Stanza sent on wire but local persistence failed"))
+        (net-err (romacs-jabber-rpc--error "not_connected" "Account is not connected")))
+    (unwind-protect
+        (progn
+          (with-current-buffer chat (romacs-jabber-chat-mode))
+          (with-current-buffer comp
+            (romacs-jabber-composer-mode)
+            (setq romacs-jabber-composer--chat chat
+                  romacs-jabber-composer--context '(:mode send))
+            (romacs-jabber-composer--handle-send-error comp chat '(:mode send) "already sent" nil persist-err)
+            (should (equal (buffer-string) ""))
+            (should (null romacs-jabber-composer--stashed-draft)))
+          ;; Standalone compose: bob got sent_persist_failed, carol got not_connected -> only carol remains
+          (with-current-buffer compose
+            (romacs-jabber-compose-mode)
+            (setq romacs-jabber-compose--account "me@example.org"
+                  romacs-jabber-compose--recipients '("bob@example.org" "carol@example.org"))
+            (insert "broadcast body")
+            (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                       (lambda (_method params &optional cb)
+                         (let ((peer (gethash "peer" params)))
+                           (funcall cb nil (if (equal peer "bob@example.org") persist-err net-err))))))
+              (romacs-jabber-compose-send))
+            (should (equal romacs-jabber-compose--recipients '("carol@example.org")))))
+      (when (buffer-live-p chat) (kill-buffer chat))
+      (when (buffer-live-p comp) (kill-buffer comp))
+      (when (buffer-live-p compose) (kill-buffer compose)))))
+
+(ert-deftest romacs-jabber-search-and-threads-preserve-muc-pm-identity ()
+  "Opening a persisted MUC PM hit from search or threads never selects the room groupchat buffer."
+  (let ((room-buf nil)
+        (pm-buf nil)
+        (search-buf (generate-new-buffer " *rj-search-pm*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'romacs-jabber-rpc-request) #'ignore)
+                  ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+          (setq room-buf (romacs-jabber-chat-open "me@example.org" "room@conf.example.org" "groupchat"))
+          (with-current-buffer search-buf
+            (romacs-jabber-search-mode)
+            (setq romacs-jabber-search--hits
+                  (list (romacs-jabber-rpc-object
+                         "id" 50 "account" "me@example.org"
+                         "peer" "room@conf.example.org/alice" "type" "chat"
+                         "timestamp" 1700001000 "snippet" "secret pm" "body" "secret pm")))
+            (romacs-jabber-search--redraw)
+            (goto-char (point-min))
+            (setq pm-buf (romacs-jabber-search-open)))
+          (should-not (eq pm-buf room-buf))
+          (should (equal (buffer-local-value 'romacs-jabber-chat--peer pm-buf) "room@conf.example.org/alice"))
+          (should (eq (buffer-local-value 'romacs-jabber-chat--is-muc-pm pm-buf) t)))
+      (when (buffer-live-p room-buf) (kill-buffer room-buf))
+      (when (buffer-live-p pm-buf) (kill-buffer pm-buf))
+      (when (buffer-live-p search-buf) (kill-buffer search-buf)))))
+
+(ert-deftest romacs-jabber-occupant-then-room-open-never-reuses-private-target ()
+  "Opening occupant full JID via `chat' then opening room via `groupchat' uses distinct buffers and targets."
+  (let ((dm-buf nil)
+        (room-buf nil)
+        (sent-peer nil)
+        (sent-type nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                   (lambda (method params &optional _cb)
+                     (when (equal method "messages.send")
+                       (setq sent-peer (gethash "peer" params)
+                             sent-type (gethash "type" params)))))
+                  ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+          (setq dm-buf (romacs-jabber-chat-open "me@example.org" "room@conf.example.org/alice" "chat"))
+          (setq room-buf (romacs-jabber-chat-open "me@example.org" "room@conf.example.org" "groupchat"))
+          (should-not (eq dm-buf room-buf))
+          (romacs-jabber-chat-send room-buf "hello room" '(:mode send))
+          (should (equal sent-peer "room@conf.example.org"))
+          (should (equal sent-type "groupchat")))
+      (when (buffer-live-p dm-buf) (kill-buffer dm-buf))
+      (when (buffer-live-p room-buf) (kill-buffer room-buf)))))
+
+(ert-deftest romacs-jabber-normal-send-and-unopened-room-pm-live-routing ()
+  "Standalone `normal' messages route to open `chat' buffers, and unopened-room PMs rekey cleanly."
+  (let ((dm-buf nil)
+        (pm-buf nil)
+        (list-peers nil)
+        (mark-peers nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                   (lambda (method params &optional cb)
+                     (pcase method
+                       ("messages.list"
+                        (push (gethash "peer" params) list-peers)
+                        (when (and cb (equal (gethash "peer" params) "auto@conf.example.org/nick"))
+                          (funcall cb (romacs-jabber-rpc-object
+                                       "messages" nil "has_more" :false
+                                       "peer" "auto@conf.example.org/nick" "is_muc_pm" t)
+                                   nil)))
+                       ("messages.mark_read"
+                        (push (gethash "peer" params) mark-peers)))))
+                  ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+          ;; Standalone `normal' message lands live in open `chat' buffer
+          (setq dm-buf (romacs-jabber-chat-open "me@example.org" "alice@example.org" "chat"))
+          (romacs-jabber-chat-handle-message
+           (romacs-jabber-rpc-object
+            "id" 501 "account" "me@example.org" "peer" "alice@example.org"
+            "type" "normal" "direction" "out" "sender_nick" "me"
+            "body" "standalone notice" "timestamp" 1700010000))
+          (with-current-buffer dm-buf
+            (should (string-match-p "standalone notice" (buffer-string))))
+          ;; Opening room/nick with unopened room sends full JID to daemon and rekeys to MUC PM
+          (setq pm-buf (romacs-jabber-chat-open "me@example.org" "auto@conf.example.org/nick" "chat"))
+          (should (member "auto@conf.example.org/nick" list-peers))
+          (should (member "auto@conf.example.org/nick" mark-peers))
+          (should (equal (buffer-local-value 'romacs-jabber-chat--peer pm-buf) "auto@conf.example.org/nick"))
+          (should (eq (buffer-local-value 'romacs-jabber-chat--is-muc-pm pm-buf) t))
+          (romacs-jabber-chat-handle-message
+           (romacs-jabber-rpc-object
+            "id" 502 "account" "me@example.org" "peer" "auto@conf.example.org/nick"
+            "type" "chat" "is_muc_pm" t "direction" "out" "sender_nick" "me"
+            "body" "private echo" "timestamp" 1700010005))
+          (with-current-buffer pm-buf
+            (should (string-match-p "private echo" (buffer-string)))))
+      (when (buffer-live-p dm-buf) (kill-buffer dm-buf))
+      (when (buffer-live-p pm-buf) (kill-buffer pm-buf)))))
+
+(ert-deftest romacs-jabber-concurrent-unresolved-occupants-never-cross-redirect ()
+  "Opening room/alice then room/bob before Alice's history arrives keeps separate buffers and targets."
+  (let ((alice-cb nil)
+        (alice-buf nil)
+        (bob-buf nil)
+        (sent-peer nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                   (lambda (method params &optional cb)
+                     (pcase method
+                       ("messages.list"
+                        (when (equal (gethash "peer" params) "room@conf.example.org/alice")
+                          (setq alice-cb cb)))
+                       ("messages.send"
+                        (setq sent-peer (gethash "peer" params))))))
+                  ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+          (setq alice-buf (romacs-jabber-chat-open "me@example.org" "room@conf.example.org/alice" "chat"))
+          (setq bob-buf (romacs-jabber-chat-open "me@example.org" "room@conf.example.org/bob" "chat"))
+          (should-not (eq alice-buf bob-buf))
+          ;; Delayed Alice history response resolves Alice ONLY, never hijacking Bob
+          (should alice-cb)
+          (funcall alice-cb
+                   (romacs-jabber-rpc-object
+                    "messages" nil "has_more" :false
+                    "peer" "room@conf.example.org/alice" "is_muc_pm" t)
+                   nil)
+          (romacs-jabber-chat-send bob-buf "hi bob" '(:mode send))
+          (should (equal sent-peer "room@conf.example.org/bob"))
+          (romacs-jabber-chat-send alice-buf "hi alice" '(:mode send))
+          (should (equal sent-peer "room@conf.example.org/alice")))
+      (when (buffer-live-p alice-buf) (kill-buffer alice-buf))
+      (when (buffer-live-p bob-buf) (kill-buffer bob-buf)))))
+
+(ert-deftest romacs-jabber-bare-chat-does-not-hijack-full-jids-and-both-dm-resources-get-live ()
+  "Existing bare chat never hijacks full JIDs; two resolved DM resource buffers both receive live events."
+  (let ((bare-room nil) (pm-a nil) (pm-b nil) (dm-1 nil) (dm-2 nil)
+        (cbs (make-hash-table :test #'equal))
+        (sent-peer nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                   (lambda (method params &optional cb)
+                     (pcase method
+                       ("messages.list" (when cb (puthash (gethash "peer" params) cb cbs)))
+                       ("messages.send" (setq sent-peer (gethash "peer" params))))))
+                  ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+          ;; R9-01: bare chat for room exists -> room/alice and room/bob still get distinct buffers & targets
+          (setq bare-room (romacs-jabber-chat-open "me@example.org" "room@conf.example.org" "chat"))
+          (setq pm-a (romacs-jabber-chat-open "me@example.org" "room@conf.example.org/alice" "chat"))
+          (setq pm-b (romacs-jabber-chat-open "me@example.org" "room@conf.example.org/bob" "chat"))
+          (should-not (eq pm-a bare-room))
+          (should-not (eq pm-b bare-room))
+          (should-not (eq pm-a pm-b))
+          (romacs-jabber-chat-send pm-a "to alice" '(:mode send))
+          (should (equal sent-peer "room@conf.example.org/alice"))
+          ;; R9-02: two DM resources both resolve to bare alice@example.org -> BOTH receive live events
+          (setq dm-1 (romacs-jabber-chat-open "me@example.org" "alice@example.org/desktop" "chat"))
+          (setq dm-2 (romacs-jabber-chat-open "me@example.org" "alice@example.org/phone" "chat"))
+          (funcall (gethash "alice@example.org/desktop" cbs)
+                   (romacs-jabber-rpc-object "messages" nil "has_more" :false "peer" "alice@example.org" "is_muc_pm" :false) nil)
+          (funcall (gethash "alice@example.org/phone" cbs)
+                   (romacs-jabber-rpc-object "messages" nil "has_more" :false "peer" "alice@example.org" "is_muc_pm" :false) nil)
+          (romacs-jabber-chat-handle-message
+           (romacs-jabber-rpc-object "id" 601 "account" "me@example.org" "peer" "alice@example.org"
+                                     "type" "chat" "direction" "in" "sender_nick" "alice"
+                                     "body" "reaches both" "timestamp" 1700020000))
+          (with-current-buffer dm-1 (should (string-match-p "reaches both" (buffer-string))))
+          (with-current-buffer dm-2 (should (string-match-p "reaches both" (buffer-string)))))
+      (dolist (b (list bare-room pm-a pm-b dm-1 dm-2))
+        (when (buffer-live-p b) (kill-buffer b))))))
+
+(ert-deftest romacs-jabber-multi-resource-dm-mam-reopen-and-pending-live-reconciliation ()
+  "Pending live messages reconcile on resolution, reopen keeps buffer, and MAM reloads all open resources."
+  (let ((dm-1 nil) (dm-2 nil)
+        (cbs (make-hash-table :test #'equal))
+        (reloads nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                   (lambda (method params &optional cb)
+                     (when (equal method "messages.list")
+                       (push (gethash "peer" params) reloads)
+                       (when cb (puthash (gethash "peer" params) cb cbs)))))
+                  ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+          (setq dm-1 (romacs-jabber-chat-open "me@example.org" "bob@example.org/desktop" "chat"))
+          (setq dm-2 (romacs-jabber-chat-open "me@example.org" "bob@example.org/phone" "chat"))
+          ;; R10-02: live bare message arrives while BOTH resources are still pending resolution
+          (romacs-jabber-chat-handle-message
+           (romacs-jabber-rpc-object "id" 701 "account" "me@example.org" "peer" "bob@example.org"
+                                     "type" "chat" "direction" "in" "sender_nick" "bob"
+                                     "body" "arrived during pending" "timestamp" 1700030000))
+          (funcall (gethash "bob@example.org/desktop" cbs)
+                   (romacs-jabber-rpc-object "messages" nil "has_more" :false "peer" "bob@example.org" "is_muc_pm" :false) nil)
+          (funcall (gethash "bob@example.org/phone" cbs)
+                   (romacs-jabber-rpc-object "messages" nil "has_more" :false "peer" "bob@example.org" "is_muc_pm" :false) nil)
+          (with-current-buffer dm-1 (should (string-match-p "arrived during pending" (buffer-string))))
+          (with-current-buffer dm-2 (should (string-match-p "arrived during pending" (buffer-string))))
+          ;; R10-03: reopening bob/desktop reuses the exact same buffer
+          (should (eq (romacs-jabber-chat-open "me@example.org" "bob@example.org/desktop" "chat") dm-1))
+          ;; R10-01: mam.progress reloads BOTH resources, and reloads phone even after desktop closes
+          (setq reloads nil)
+          (romacs-jabber-chat-handle-event
+           "mam.progress" (romacs-jabber-rpc-object "account" "me@example.org" "peer" "bob@example.org" "done" t))
+          (should (member "bob@example.org/desktop" reloads))
+          (should (member "bob@example.org/phone" reloads))
+          (kill-buffer dm-1)
+          (setq dm-1 nil reloads nil)
+          (romacs-jabber-chat-handle-event
+           "mam.progress" (romacs-jabber-rpc-object "account" "me@example.org" "peer" "bob@example.org" "done" t))
+          (should (member "bob@example.org/phone" reloads)))
+      (dolist (b (list dm-1 dm-2))
+        (when (buffer-live-p b) (kill-buffer b))))))
+
+(ert-deftest romacs-jabber-pending-pm-discards-bare-msg-and-worker-queues-second-edit ()
+  "Single pending PM discards bare room messages; second edit during worker styling is preserved."
+  (let ((pm-buf nil) (dm-buf nil) (pm-cb nil) (dm-cb nil) (worker-cb nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                   (lambda (method params &optional cb)
+                     (when (equal method "messages.list")
+                       (pcase (gethash "peer" params)
+                         ("room@conf.example.org/alice" (setq pm-cb cb))
+                         ("carol@example.org/phone" (setq dm-cb cb))))))
+                  ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+          ;; R11-02: single unresolved room/alice queues bare message and discards on PM resolution
+          (setq pm-buf (romacs-jabber-chat-open "me@example.org" "room@conf.example.org/alice" "chat"))
+          (romacs-jabber-chat-handle-message
+           (romacs-jabber-rpc-object "id" 801 "account" "me@example.org" "peer" "room@conf.example.org"
+                                     "type" "chat" "direction" "in" "sender_nick" "stranger"
+                                     "body" "bare stray msg" "timestamp" 1700040000))
+          (funcall pm-cb (romacs-jabber-rpc-object
+                          "messages" nil "has_more" :false
+                          "peer" "room@conf.example.org/alice" "is_muc_pm" t) nil)
+          (with-current-buffer pm-buf
+            (should-not (string-match-p "bare stray msg" (buffer-string))))
+          ;; R11-01: first edit before resolution + second edit during worker styling -> final text is edit #2
+          (setq dm-buf (romacs-jabber-chat-open "me@example.org" "carol@example.org/phone" "chat"))
+          (let ((orig (romacs-jabber-rpc-object "id" 802 "account" "me@example.org" "peer" "carol@example.org"
+                                                "type" "chat" "direction" "in" "sender_nick" "carol"
+                                                "body" "v0" "timestamp" 1700040010))
+                (edit1 (romacs-jabber-rpc-object "id" 802 "account" "me@example.org" "peer" "carol@example.org"
+                                                 "type" "chat" "direction" "in" "sender_nick" "carol"
+                                                 "body" "v1" "edited" t "timestamp" 1700040010))
+                (edit2 (romacs-jabber-rpc-object "id" 802 "account" "me@example.org" "peer" "carol@example.org"
+                                                 "type" "chat" "direction" "in" "sender_nick" "carol"
+                                                 "body" "v2-final" "edited" t "timestamp" 1700040010)))
+            (romacs-jabber-chat-handle-update edit1)
+            (cl-letf (((symbol-function 'romacs-jabber-worker-style-batch)
+                       (lambda (_msgs cb) (setq worker-cb cb))))
+              (funcall dm-cb (romacs-jabber-rpc-object
+                              "messages" (list orig) "has_more" :false
+                              "peer" "carol@example.org" "is_muc_pm" :false) nil))
+            ;; R12-01: unrelated live message arrives during worker styling before edit2
+            (romacs-jabber-chat-handle-message
+             (romacs-jabber-rpc-object "id" 803 "account" "me@example.org" "peer" "carol@example.org"
+                                       "type" "chat" "direction" "in" "sender_nick" "carol"
+                                       "body" "unrelated live" "timestamp" 1700040020))
+            (romacs-jabber-chat-handle-update edit2)
+            (funcall worker-cb (make-hash-table :test #'eql))
+            (with-current-buffer dm-buf
+              (should (string-match-p "v2-final" (buffer-string)))
+              (should (string-match-p "unrelated live" (buffer-string)))
+              (should-not (string-match-p "v1" (buffer-string))))))
+          ;; R12-02 + R13-01 + R13-02: PM confirmation keeps matching PM edits, drops bare-room events,
+          ;; and rejects stale bare-peer history snapshots by reloading with is_muc_pm
+          (let ((pm2 nil) (room2 nil) (pm2-cbs nil) (pm2-reqs nil))
+            (unwind-protect
+                (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                           (lambda (method params &optional cb)
+                             (when (and (equal method "messages.list")
+                                        (equal (gethash "peer" params) "room2@conf.example.org/alice"))
+                               (push (gethash "is_muc_pm" params) pm2-reqs)
+                               (when cb (push cb pm2-cbs)))))
+                          ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+                  (setq pm2 (romacs-jabber-chat-open "me@example.org" "room2@conf.example.org/alice" "chat"))
+                  (let ((first-cb (car pm2-cbs))
+                        (pm-orig (romacs-jabber-rpc-object "id" 805 "account" "me@example.org"
+                                                           "peer" "room2@conf.example.org/alice"
+                                                           "type" "chat" "direction" "in" "sender_nick" "alice"
+                                                           "body" "pm-v0" "timestamp" 1700040031))
+                        (pm-edit (romacs-jabber-rpc-object "id" 805 "account" "me@example.org"
+                                                           "peer" "room2@conf.example.org/alice"
+                                                           "type" "chat" "direction" "in" "sender_nick" "alice"
+                                                           "body" "pm-v1-edited" "edited" t "timestamp" 1700040031))
+                        (bare-row (romacs-jabber-rpc-object "id" 806 "account" "me@example.org"
+                                                            "peer" "room2@conf.example.org"
+                                                            "type" "chat" "direction" "in" "sender_nick" "stranger"
+                                                            "body" "stale bare history" "timestamp" 1700040025)))
+                    (romacs-jabber-chat-handle-message
+                     (romacs-jabber-rpc-object "id" 804 "account" "me@example.org" "peer" "room2@conf.example.org"
+                                               "type" "chat" "direction" "in" "sender_nick" "x"
+                                               "body" "must not leak to pm2" "timestamp" 1700040030))
+                    (romacs-jabber-chat-handle-update pm-edit)
+                    (setq room2 (romacs-jabber-chat-open "me@example.org" "room2@conf.example.org" "groupchat"))
+                    (romacs-jabber-chat-open "me@example.org" "room2@conf.example.org/alice" "chat")
+                    ;; Stale bare snapshot from pre-promotion request is ignored
+                    (funcall first-cb (romacs-jabber-rpc-object "messages" (list bare-row) "has_more" :false
+                                                                "peer" "room2@conf.example.org" "is_muc_pm" :false) nil)
+                    (with-current-buffer pm2
+                      (should-not (string-match-p "stale bare history" (buffer-string))))
+                    ;; Reloaded request passes is_muc_pm=t and applies the surviving PM edit
+                    (should (eq (car pm2-reqs) t))
+                    (funcall (car pm2-cbs) (romacs-jabber-rpc-object "messages" (list pm-orig) "has_more" :false
+                                                                     "peer" "room2@conf.example.org/alice" "is_muc_pm" t) nil)
+                    (with-current-buffer pm2
+                      (should (string-match-p "pm-v1-edited" (buffer-string)))
+                      (should-not (string-match-p "must not leak to pm2" (buffer-string))))))
+              (when (buffer-live-p pm2) (kill-buffer pm2))
+              (when (buffer-live-p room2) (kill-buffer room2))))
+          ;; R14-01 + R15-01: pre-join room/alice already resolved to bare JID; after room opens,
+          ;; reopening promotes peer to room/alice, clears rendered bare text immediately even if
+          ;; PM history times out, and retries history load on next reopen
+          (let ((pm3 nil) (room3 nil) (sent-peer nil) (sent-pm nil) (pm3-reloads 0) (fail-once t))
+            (unwind-protect
+                (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                           (lambda (method params &optional cb)
+                             (pcase method
+                               ("messages.list"
+                                (when (equal (gethash "peer" params) "room3@conf.example.org/alice")
+                                  (cl-incf pm3-reloads)
+                                  (when cb
+                                    (if (eq (gethash "is_muc_pm" params) t)
+                                        (if fail-once
+                                            (progn
+                                              (setq fail-once nil)
+                                              (funcall cb nil (romacs-jabber-rpc--error "timeout" "timed out")))
+                                          (funcall cb (romacs-jabber-rpc-object
+                                                       "messages" nil "has_more" :false
+                                                       "peer" "room3@conf.example.org/alice" "is_muc_pm" t) nil))
+                                      (funcall cb (romacs-jabber-rpc-object
+                                                   "messages" (list (romacs-jabber-rpc-object
+                                                                     "id" 810 "account" "me@example.org"
+                                                                     "peer" "room3@conf.example.org"
+                                                                     "type" "chat" "direction" "in"
+                                                                     "sender_nick" "x" "body" "old bare row"
+                                                                     "timestamp" 1700040040))
+                                                   "has_more" :false
+                                                   "peer" "room3@conf.example.org" "is_muc_pm" :false) nil)))))
+                               ("messages.send"
+                                (setq sent-peer (gethash "peer" params)
+                                      sent-pm (gethash "is_muc_pm" params))))))
+                          ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+                  (setq pm3 (romacs-jabber-chat-open "me@example.org" "room3@conf.example.org/alice" "chat"))
+                  (should (equal (buffer-local-value 'romacs-jabber-chat--peer pm3) "room3@conf.example.org"))
+                  (setq room3 (romacs-jabber-chat-open "me@example.org" "room3@conf.example.org" "groupchat"))
+                  ;; First PM reopen times out: stale bare text is STILL cleared immediately
+                  (romacs-jabber-chat-open "me@example.org" "room3@conf.example.org/alice" "chat")
+                  (should (= pm3-reloads 2))
+                  (with-current-buffer pm3
+                    (should-not (string-match-p "old bare row" (buffer-string))))
+                  ;; Second PM reopen retries the failed load
+                  (romacs-jabber-chat-open "me@example.org" "room3@conf.example.org/alice" "chat")
+                  (should (= pm3-reloads 3))
+                  (should (equal (buffer-local-value 'romacs-jabber-chat--peer pm3) "room3@conf.example.org/alice"))
+                  (romacs-jabber-chat-send pm3 "private hi" '(:mode send))
+                  (should (equal sent-peer "room3@conf.example.org/alice"))
+                  (should (eq sent-pm t)))
+              (when (buffer-live-p pm3) (kill-buffer pm3))
+              (when (buffer-live-p room3) (kill-buffer room3))))
+          ;; R16-01 + R16-02: failed history load clears stale queued edits so retry snapshot wins,
+          ;; and reopening a groupchat retries a failed initial history load
+          (let ((gc nil) (gc-cb nil) (gc-reqs 0) (dm4 nil) (dm4-cb nil) (dm4-reqs 0))
+            (unwind-protect
+                (cl-letf (((symbol-function 'romacs-jabber-rpc-request)
+                           (lambda (method params &optional cb)
+                             (when (equal method "messages.list")
+                               (pcase (gethash "peer" params)
+                                 ("retry-room@conf.example.org"
+                                  (cl-incf gc-reqs) (setq gc-cb cb))
+                                 ("dave@example.org"
+                                  (cl-incf dm4-reqs) (setq dm4-cb cb))))))
+                          ((symbol-function 'pop-to-buffer-same-window) #'ignore))
+                  (setq gc (romacs-jabber-chat-open "me@example.org" "retry-room@conf.example.org" "groupchat"))
+                  (funcall gc-cb nil (romacs-jabber-rpc--error "timeout" "timed out"))
+                  (romacs-jabber-chat-open "me@example.org" "retry-room@conf.example.org" "groupchat")
+                  (should (= gc-reqs 2))
+                  (setq dm4 (romacs-jabber-chat-open "me@example.org" "dave@example.org" "chat"))
+                  ;; First edit queued during attempt #1, then attempt #1 times out
+                  (romacs-jabber-chat-handle-update
+                   (romacs-jabber-rpc-object "id" 820 "account" "me@example.org" "peer" "dave@example.org"
+                                             "type" "chat" "direction" "in" "sender_nick" "dave"
+                                             "body" "stale-edit-1" "edited" t "timestamp" 1700040050))
+                  (funcall dm4-cb nil (romacs-jabber-rpc--error "timeout" "timed out"))
+                  ;; Reopen retries and returns fresh snapshot with edit-2; stale edit-1 must not overwrite it
+                  (romacs-jabber-chat-open "me@example.org" "dave@example.org" "chat")
+                  (should (= dm4-reqs 2))
+                  (funcall dm4-cb (romacs-jabber-rpc-object
+                                   "messages" (list (romacs-jabber-rpc-object
+                                                     "id" 820 "account" "me@example.org" "peer" "dave@example.org"
+                                                     "type" "chat" "direction" "in" "sender_nick" "dave"
+                                                     "body" "fresh-edit-2" "edited" t "timestamp" 1700040050))
+                                   "has_more" :false "peer" "dave@example.org" "is_muc_pm" :false) nil)
+                  (with-current-buffer dm4
+                    (should (string-match-p "fresh-edit-2" (buffer-string)))
+                    (should-not (string-match-p "stale-edit-1" (buffer-string)))))
+              (when (buffer-live-p gc) (kill-buffer gc))
+              (when (buffer-live-p dm4) (kill-buffer dm4))))
+      (dolist (b (list pm-buf dm-buf))
+        (when (buffer-live-p b) (kill-buffer b))))))
 
 (provide 'romacs-jabber-tests)
 ;;; romacs-jabber-tests.el ends here

@@ -1,10 +1,11 @@
 defmodule RomacsJabber.XMPP.NS do
   @moduledoc """
-  Standard XMPP and XEP XML namespace URIs.
+  Standard XMPP and active XEP XML namespace URIs.
   """
 
   def client, do: "jabber:client"
   def streams, do: "http://etherx.jabber.org/streams"
+  def stanzas, do: "urn:ietf:params:xml:ns:xmpp-stanzas"
   def tls, do: "urn:ietf:params:xml:ns:xmpp-tls"
   def sasl, do: "urn:ietf:params:xml:ns:xmpp-sasl"
   def bind, do: "urn:ietf:params:xml:ns:xmpp-bind"
@@ -18,6 +19,7 @@ defmodule RomacsJabber.XMPP.NS do
   def muc, do: "http://jabber.org/protocol/muc"
   def muc_user, do: "http://jabber.org/protocol/muc#user"
   def muc_admin, do: "http://jabber.org/protocol/muc#admin"
+  def muc_owner, do: "http://jabber.org/protocol/muc#owner"
   def direct_invite, do: "jabber:x:conference"
   def chatstates, do: "http://jabber.org/protocol/chatstates"
   def receipts, do: "urn:xmpp:receipts"
@@ -48,8 +50,20 @@ defmodule RomacsJabber.XMPP.NS do
   def bookmarks_legacy, do: "storage:bookmarks"
   def private_xml, do: "jabber:iq:private"
   def vcard, do: "vcard-temp"
+  def vcard_update, do: "vcard-temp:x:update"
+  def avatar_data, do: "urn:xmpp:avatar:data"
+  def avatar_metadata, do: "urn:xmpp:avatar:metadata"
   def version, do: "jabber:iq:version"
+  def time, do: "urn:xmpp:time"
   def last_activity, do: "jabber:iq:last"
   def occupant_id, do: "urn:xmpp:occupant-id:0"
   def fastening, do: "urn:xmpp:fasten:0"
+  def commands, do: "http://jabber.org/protocol/commands"
+  def rc, do: "http://jabber.org/protocol/rc"
+  def register, do: "jabber:iq:register"
+  def search, do: "jabber:iq:search"
+  def rtt, do: "urn:xmpp:rtt:0"
+  def eme, do: "urn:xmpp:eme:0"
+  def jingle, do: "urn:xmpp:jingle:1"
+  def jingle_message, do: "urn:xmpp:jingle-message:0"
 end

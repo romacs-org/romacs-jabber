@@ -4,6 +4,10 @@ defmodule RomacsJabber.Application do
 
   @impl true
   def start(_type, _args) do
+    if :ets.whereis(:romacs_jabber_accounts) == :undefined do
+      :ets.new(:romacs_jabber_accounts, [:named_table, :public, :set, read_concurrency: true])
+    end
+
     start_socket? = Application.get_env(:romacs_jabber, :start_socket_server, true)
 
     children =

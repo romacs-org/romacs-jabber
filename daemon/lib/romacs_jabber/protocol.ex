@@ -3,62 +3,27 @@ defmodule RomacsJabber.Protocol do
   Pure NDJSON JSON-RPC 2.0 framing and error formatting per CONTRACT.md.
   """
 
+  alias RomacsJabber.RpcRouter
+  alias RomacsJabber.XMPP.Extension
+
   @max_line 1_048_576
   @protocol_version [1, 0]
 
-  @capabilities [
-    "accounts.configure",
-    "accounts.connect",
-    "accounts.disconnect",
-    "accounts.status",
-    "presence.set",
-    "csi.set",
-    "roster.list",
-    "roster.add",
-    "roster.remove",
-    "roster.rename",
-    "roster.subscription",
-    "conversations.list",
-    "messages.list",
-    "messages.send",
-    "messages.correct",
-    "messages.react",
-    "messages.retract",
-    "messages.mark_read",
-    "messages.search",
-    "chatstate.send",
-    "mam.sync",
-    "muc.join",
-    "muc.leave",
-    "muc.subject",
-    "muc.participants",
-    "muc.invite",
-    "muc.kick",
-    "muc.ban",
-    "bookmarks.list",
-    "bookmarks.set",
-    "bookmarks.remove",
-    "upload.file",
-    "blocking.list",
-    "blocking.block",
-    "blocking.unblock",
-    "disco.info",
-    "disco.items",
-    "vcard.get",
-    "preview.fetch",
-    "debug.subscribe_xml",
-    "debug.xml_tail"
-  ]
-
   def max_line, do: @max_line
-  def capabilities, do: @capabilities
+
+  @spec capabilities() :: [String.t()]
+  def capabilities do
+    (RpcRouter.core_methods() ++ Extension.Registry.all_rpc_methods())
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
 
   @spec encode_hello(String.t(), String.t()) :: binary()
   def encode_hello(db_path, epoch) do
     encode_line(%{
       "hello" => "romacs-jabber",
       "version" => @protocol_version,
-      "capabilities" => @capabilities,
+      "capabilities" => capabilities(),
       "max_line" => @max_line,
       "db" => db_path,
       "epoch" => epoch
@@ -121,19 +86,16 @@ defmodule RomacsJabber.Protocol do
     encode_line(%{"jsonrpc" => "2.0", "method" => method, "params" => normalize(params)})
   end
 
-  defp encode_line(map) do
-    [map |> :json.encode(), "\n"] |> IO.iodata_to_binary()
-  end
+  defp encode_line(map), do: [map |> :json.encode(), "\n"] |> IO.iodata_to_binary()
 
+  defp normalize(%MapSet{} = set), do: set |> MapSet.to_list() |> normalize()
   defp normalize(val) when is_struct(val), do: val |> Map.from_struct() |> normalize()
-
-  defp normalize(val) when is_map(val) do
-    Map.new(val, fn {k, v} -> {to_string(k), normalize(v)} end)
-  end
-
+  defp normalize(val) when is_map(val), do: Map.new(val, fn {k, v} -> {to_string(k), normalize(v)} end)
   defp normalize(val) when is_list(val), do: Enum.map(val, &normalize/1)
+  defp normalize(val) when is_tuple(val), do: val |> Tuple.to_list() |> normalize()
   defp normalize(nil), do: :null
   defp normalize(val) when is_boolean(val), do: val
   defp normalize(val) when is_atom(val), do: Atom.to_string(val)
+  defp normalize(val) when is_binary(val), do: if(String.valid?(val), do: val, else: Base.encode64(val))
   defp normalize(val), do: val
 end
