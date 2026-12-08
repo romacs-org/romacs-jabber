@@ -1467,6 +1467,124 @@ keeps the previous value."
       (should (eq romacs-jabber-service-supervise 'external))
       (should (eq (romacs-service-spec-supervise (romacs-service-spec svc)) 'external)))))
 
+(ert-deftest romacs-jabber-rpc-supervise-goes-through-romacs-service ()
+  "A supervise change reaches the service only through
+`romacs-service-set-supervise': refused while live, applied on close."
+  (should (fboundp 'romacs-service-set-supervise))
+  (romacs-jabber-test--with-socket sock
+    (let* ((romacs-jabber-accounts nil) (calls nil)
+           (set-supervise (symbol-function 'romacs-service-set-supervise)))
+      (cl-letf (((symbol-function 'romacs-service-set-supervise)
+                 (lambda (svc mode)
+                   (let ((applied (funcall set-supervise svc mode)))
+                     (push (list mode (and applied t)) calls)
+                     applied))))
+        (romacs-jabber-test--start-daemon sock "ep-1" #'ignore)
+        (let ((svc (romacs-jabber-rpc-connect)))
+          (should (romacs-jabber-test--wait #'romacs-jabber-rpc-connected-p))
+          (setq calls nil)
+          (customize-set-variable 'romacs-jabber-service-supervise 'child)
+          (should (equal calls '((child nil))))
+          (should (eq (plist-get (romacs-service-status svc) :supervise) 'external))
+          (romacs-service-close svc)
+          (should (equal (car calls) '(child t)))
+          (should (eq (plist-get (romacs-service-status svc) :supervise) 'child)))))))
+
+(ert-deftest romacs-jabber-rpc-default-supervise-follows-the-keeper ()
+  "The default is `keeper' when the session may run a keeper and `child'
+otherwise; a value set before the option loads is kept."
+  (should (featurep 'romacs-service-keeper))
+  (let ((keeper (make-temp-file "rj-keeper-" nil nil "#!/bin/sh\n")))
+    (set-file-modes keeper #o755)
+    (unwind-protect
+        (cl-letf (((symbol-function 'romacs-keeper-program) (lambda () keeper)))
+          (let ((romacs-keeper-enabled t))
+            (should (eq (romacs-jabber-rpc--default-supervise) 'keeper))
+            (should (eq (eval (car (get 'romacs-jabber-service-supervise 'standard-value)) t) 'keeper))
+            (cl-letf (((symbol-function 'romacs-keeper-program) (lambda () "/nonexistent/romacs-keeper")))
+              (should (eq (romacs-jabber-rpc--default-supervise) 'child))))
+          (let ((romacs-keeper-enabled nil))
+            (should (eq (romacs-jabber-rpc--default-supervise) 'child))
+            (should (eq (eval (car (get 'romacs-jabber-service-supervise 'standard-value)) t) 'child)))
+          (let ((romacs-jabber-service-supervise 'external))
+            (custom-initialize-default 'romacs-jabber-service-supervise
+                                       (car (get 'romacs-jabber-service-supervise 'standard-value)))
+            (should (eq romacs-jabber-service-supervise 'external))))
+      (delete-file keeper))))
+
+(defconst romacs-jabber-test--keeper-daemon
+  "#!/usr/bin/env python3
+import json, os, signal, socket, sys
+path = os.environ['ROMACS_JABBER_SOCKET']
+def leave(*_):
+    if os.path.exists(path): os.unlink(path)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, leave)
+if os.path.exists(path): os.unlink(path)
+server = socket.socket(socket.AF_UNIX)
+server.bind(path)
+server.listen(4)
+hello = {'hello': 'romacs-jabber', 'version': [1, 0], 'capabilities': [],
+         'max_line': 1048576, 'epoch': str(os.getpid())}
+while True:
+    client, _ = server.accept()
+    client.sendall((json.dumps(hello) + '\\n').encode())
+    for line in client.makefile('r'):
+        message = json.loads(line)
+        if 'id' in message:
+            reply = {'jsonrpc': '2.0', 'id': message['id'], 'result': {}}
+            client.sendall((json.dumps(reply) + '\\n').encode())
+    client.close()
+"
+  "A daemon for the keeper test: greets with its pid as epoch, answers {}.")
+
+(defun romacs-jabber-test--kept-daemons ()
+  "The running `service' handles of the attached keeper."
+  (cl-remove-if-not (lambda (row) (and (equal (plist-get row :kind) "service")
+                                       (eq (car-safe (plist-get row :status)) 'running)))
+                    (romacs-keeper-handles)))
+
+(ert-deftest romacs-jabber-rpc-keeper-daemon-outlives-close-and-restarts ()
+  "Under `keeper' a real keeper of the test's own starts the daemon: a
+fresh service (a restarted editor) reaches the one a closed connection
+left, a restart replaces it, and leaving `keeper' on close stops it."
+  (skip-unless (and (fboundp 'romacs-service-set-supervise) (featurep 'romacs-service-keeper)
+                    (file-executable-p (romacs-keeper-program)) (executable-find "python3")))
+  (should-not (romacs-keeper-attached-p))
+  (romacs-jabber-test--with-socket sock
+    (let* ((romacs-jabber-program (expand-file-name "romacs-jabber-daemon" (file-name-directory sock)))
+           (romacs-jabber-accounts nil) (inhibit-message t)
+           (romacs-keeper-enabled t) (romacs-keeper-use-systemd nil) (romacs-keeper-attachment nil)
+           (epoch (lambda () (romacs-service-epoch 'jabber)))
+           (first nil))
+      (with-temp-file romacs-jabber-program (insert romacs-jabber-test--keeper-daemon))
+      (set-file-modes romacs-jabber-program #o755)
+      (romacs-keeper-attach (format "rj-test-%d" (emacs-pid)))
+      (unwind-protect
+          (progn
+            (customize-set-variable 'romacs-jabber-service-supervise 'keeper)
+            (romacs-jabber-rpc-connect)
+            (should (romacs-jabber-test--wait #'romacs-jabber-rpc-connected-p 10))
+            (setq first (funcall epoch))
+            (should (= (length (romacs-jabber-test--kept-daemons)) 1))
+            (romacs-service-unregister 'jabber)
+            (romacs-jabber-rpc-connect)
+            (should (romacs-jabber-test--wait #'romacs-jabber-rpc-connected-p 10))
+            (should (equal (funcall epoch) first))
+            (romacs-service-restart 'jabber)
+            (should (romacs-jabber-test--wait
+                     (lambda () (and (romacs-jabber-rpc-connected-p) (not (equal (funcall epoch) first))))
+                     10))
+            (should (= (length (romacs-jabber-test--kept-daemons)) 1))
+            (customize-set-variable 'romacs-jabber-service-supervise 'child)
+            (should (eq (plist-get (romacs-service-status 'jabber) :supervise) 'keeper))
+            (romacs-service-close 'jabber)
+            (should (eq (plist-get (romacs-service-status 'jabber) :supervise) 'child))
+            (should (romacs-jabber-test--wait (lambda () (null (romacs-jabber-test--kept-daemons))) 10)))
+        (ignore-errors (romacs-service-close 'jabber t))
+        (ignore-errors (romacs-keeper-shutdown))
+        (ignore-errors (romacs-keeper-detach))))))
+
 (ert-deftest romacs-jabber-rpc-configure-respects-request-timeout ()
   "An unanswered `accounts.configure' fails the gate after `romacs-jabber-request-timeout'."
   (romacs-jabber-test--with-socket sock
